@@ -4,12 +4,35 @@ use std::process::Command;
 use std::time::Duration;
 
 use amane::Service;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigService, ShellManifest};
 use crate::services::palettes::{
     PaletteSpec, default_palette_for_mode, find_palette, find_palette_or_alias,
     resolve_manifest_palette,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProfile {
+    pub id: String,
+    pub name: String,
+    pub style: String,
+    pub dark_mode: bool,
+    pub accent: String,
+    pub background: String,
+    pub surface: String,
+    pub foreground: String,
+    pub font: String,
+    pub gtk_theme: String,
+    pub icon_theme: String,
+    pub cursor_theme: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CustomProfileFile {
+    #[serde(default)]
+    profiles: Vec<CustomProfile>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiceProfile {
@@ -106,6 +129,7 @@ pub struct AppearanceService {
     pub wallpapers: Vec<PathBuf>,
     pub current_wallpaper: Option<PathBuf>,
     pub selected_palette_family: String,
+    pub custom_profiles: Vec<CustomProfile>,
     pub status_message: Option<String>,
 }
 
@@ -124,6 +148,7 @@ impl Service for AppearanceService {
             wallpapers: Vec::new(),
             current_wallpaper: None,
             selected_palette_family: "All".to_string(),
+            custom_profiles: Vec::new(),
             status_message: None,
         };
         svc.refresh_all();
@@ -135,18 +160,29 @@ impl Service for AppearanceService {
     }
 
     fn update(&mut self) -> bool {
+        let prev_wallpapers = self.wallpapers.clone();
         self.refresh_all();
-        false
+        self.wallpapers != prev_wallpapers
     }
 }
 
 impl AppearanceService {
+    pub fn refresh_wallpapers() {
+        let scanned = scan_wallpapers();
+        let mut svc = AppearanceService::write();
+        if svc.wallpapers != scanned {
+            svc.wallpapers = scanned;
+            amane::request_frame();
+        }
+    }
+
     pub fn refresh_all(&mut self) {
         self.gtk_themes = scan_gtk_themes();
         self.icon_themes = scan_icon_themes();
         self.cursor_themes = scan_cursor_themes();
         self.font_families = scan_font_families();
         self.wallpapers = scan_wallpapers();
+        self.custom_profiles = load_custom_profiles();
 
         // Read current gsettings
         if let Ok(theme) = read_gsetting("gtk-theme") {
@@ -240,6 +276,15 @@ impl AppearanceService {
             m.theme.wallpaper = Some(path_str.clone());
         });
 
+        // Keep wallpaper.sh cache in sync so Niri startup restores the chosen wallpaper on reboot
+        if let Ok(home) = std::env::var("HOME") {
+            let cache_dir = PathBuf::from(home).join(".cache/dotfield");
+            if fs::create_dir_all(&cache_dir).is_ok() {
+                let _ = fs::write(cache_dir.join("current_wallpaper"), &path_str);
+                let _ = fs::write(cache_dir.join("current_niri_wallpaper"), &path_str);
+            }
+        }
+
         {
             let mut svc = AppearanceService::write();
             svc.current_wallpaper = Some(path.to_path_buf());
@@ -290,6 +335,120 @@ impl AppearanceService {
         if let Some(manifest) = updated {
             Self::reconcile_theme(&manifest);
         }
+    }
+
+    pub fn save_current_as_profile(name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            let mut svc = AppearanceService::write();
+            svc.status_message = Some("Enter a profile name first".to_string());
+            amane::request_frame();
+            return;
+        }
+        let manifest = ConfigService::read().manifest.clone();
+        let (font, gtk_theme, icon_theme, cursor_theme) = {
+            let svc = AppearanceService::read();
+            (
+                svc.current_font.clone(),
+                svc.current_gtk_theme.clone(),
+                svc.current_icon_theme.clone(),
+                svc.current_cursor_theme.clone(),
+            )
+        };
+        let slug: String = trimmed
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let id = if slug.is_empty() {
+            "custom-profile".to_string()
+        } else {
+            slug
+        };
+        let profile = CustomProfile {
+            id,
+            name: trimmed.to_string(),
+            style: manifest.theme.style.clone(),
+            dark_mode: manifest.theme.dark_mode,
+            accent: manifest.palette.accent.clone(),
+            background: manifest.palette.background.clone(),
+            surface: manifest.palette.surface.clone(),
+            foreground: manifest.palette.foreground.clone(),
+            font,
+            gtk_theme,
+            icon_theme,
+            cursor_theme,
+        };
+        let path = custom_profiles_path();
+        if let Err(err) = save_custom_profile_to(&path, profile.clone()) {
+            let mut svc = AppearanceService::write();
+            svc.status_message = Some(format!("Failed to save profile: {err}"));
+        } else {
+            let mut svc = AppearanceService::write();
+            svc.custom_profiles = load_custom_profiles_from(&path);
+            svc.status_message = Some(format!("Saved profile '{}'", profile.name));
+        }
+        amane::request_frame();
+    }
+
+    pub fn apply_custom_profile(profile: &CustomProfile) {
+        let is_hex = |s: &str| {
+            let t = s.trim();
+            t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit())
+        };
+        if !is_hex(&profile.accent)
+            || !is_hex(&profile.background)
+            || !is_hex(&profile.surface)
+            || !is_hex(&profile.foreground)
+        {
+            let mut svc = AppearanceService::write();
+            svc.status_message = Some(format!(
+                "Invalid hex color in custom profile '{}'",
+                profile.name
+            ));
+            amane::request_frame();
+            return;
+        }
+
+        let mut updated = None;
+        let _ = ConfigService::update_and_save(|m| {
+            m.theme.style = profile.style.clone();
+            m.theme.dark_mode = profile.dark_mode;
+            m.palette.accent = profile.accent.clone();
+            m.palette.background = profile.background.clone();
+            m.palette.surface = profile.surface.clone();
+            m.palette.foreground = profile.foreground.clone();
+            updated = Some(m.clone());
+        });
+
+        let _ = write_gsetting("gtk-theme", &profile.gtk_theme);
+        let _ = write_gsetting("icon-theme", &profile.icon_theme);
+        let _ = write_gsetting("cursor-theme", &profile.cursor_theme);
+        let _ = write_gsetting("font-name", &profile.font);
+
+        {
+            let mut svc = AppearanceService::write();
+            svc.current_gtk_theme = profile.gtk_theme.clone();
+            svc.current_icon_theme = profile.icon_theme.clone();
+            svc.current_cursor_theme = profile.cursor_theme.clone();
+            svc.current_font = profile.font.clone();
+            svc.status_message = Some(format!("Loaded custom profile '{}'", profile.name));
+        }
+
+        if let Some(manifest) = updated {
+            Self::reconcile_theme(&manifest);
+        }
+    }
+
+    pub fn delete_custom_profile(id: &str) {
+        let path = custom_profiles_path();
+        let _ = delete_custom_profile_from(&path, id);
+        let mut svc = AppearanceService::write();
+        svc.custom_profiles = load_custom_profiles_from(&path);
+        svc.status_message = Some("Deleted custom profile".to_string());
+        amane::request_frame();
     }
 
     pub fn apply_palette(spec: &PaletteSpec) {
@@ -541,17 +700,26 @@ fn scan_font_families() -> Vec<String> {
 }
 
 fn scan_wallpapers() -> Vec<PathBuf> {
-    let mut wallpapers = Vec::new();
     let candidates = [
+        dirs_home("dev/projects/dotfield/Wallpapers/Imgs"),
+        dirs_home("dev/projects/dotfield/Wallpapers/Gifs"),
+        dirs_home(".config/dotfield/background/Wallpapers"),
+        dirs_home(".config/dotfield/background/Gifs"),
         dirs_home("Pictures/Wallpapers"),
+        dirs_home("Pictures/Wallpapers/Imgs"),
+        dirs_home("Pictures/Wallpapers/Gifs"),
         dirs_home("Pictures/wallpapers"),
         dirs_home(".local/share/wallpapers"),
         PathBuf::from("/usr/share/backgrounds"),
     ];
+    scan_wallpapers_in(&candidates)
+}
 
-    let valid_exts = ["png", "jpg", "jpeg", "webp"];
+fn scan_wallpapers_in(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut wallpapers = Vec::new();
+    let valid_exts = ["png", "jpg", "jpeg", "webp", "gif"];
 
-    for dir in &candidates {
+    for dir in candidates {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -640,6 +808,51 @@ pub fn transition_manifest_toggle_sync(m: &mut ShellManifest) -> bool {
     m.theme.sync_apps
 }
 
+pub fn custom_profiles_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config/dotfield/custom_profiles.toml")
+}
+
+pub fn load_custom_profiles() -> Vec<CustomProfile> {
+    load_custom_profiles_from(&custom_profiles_path())
+}
+
+pub fn load_custom_profiles_from(path: &Path) -> Vec<CustomProfile> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    toml::from_str::<CustomProfileFile>(&raw)
+        .map(|f| f.profiles)
+        .unwrap_or_default()
+}
+
+pub fn save_custom_profile_to(path: &Path, profile: CustomProfile) -> std::io::Result<()> {
+    let mut profiles = load_custom_profiles_from(path);
+    if let Some(existing) = profiles.iter_mut().find(|p| p.id == profile.id) {
+        *existing = profile;
+    } else {
+        profiles.push(profile);
+    }
+    write_custom_profiles_atomic(path, &CustomProfileFile { profiles })
+}
+
+pub fn delete_custom_profile_from(path: &Path, id: &str) -> std::io::Result<()> {
+    let mut profiles = load_custom_profiles_from(path);
+    profiles.retain(|p| p.id != id);
+    write_custom_profiles_atomic(path, &CustomProfileFile { profiles })
+}
+
+fn write_custom_profiles_atomic(path: &Path, data: &CustomProfileFile) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = toml::to_string_pretty(data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +919,59 @@ mod tests {
     fn test_scan_font_families_fallback() {
         let fonts = scan_font_families();
         assert!(!fonts.is_empty());
+    }
+
+    #[test]
+    fn test_scan_wallpapers_in_returns_all_valid_images() {
+        let tmp = std::env::temp_dir().join(format!(
+            "amane_wp_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        for i in 0..10 {
+            let ext = ["png", "jpg", "jpeg", "webp", "gif"][i % 5];
+            fs::write(tmp.join(format!("wp_{i:02}.{ext}")), b"").unwrap();
+        }
+        fs::write(tmp.join("notes.txt"), b"").unwrap();
+
+        let found = scan_wallpapers_in(std::slice::from_ref(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(found.len(), 10);
+    }
+
+    #[test]
+    fn test_custom_profile_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "amane_profiles_test_{}.toml",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = CustomProfile {
+            id: "midnight-blue".to_string(),
+            name: "Midnight Blue".to_string(),
+            style: "cyber-synthwave".to_string(),
+            dark_mode: true,
+            accent: "#04C5F0".to_string(),
+            background: "#0B0D14".to_string(),
+            surface: "#121521".to_string(),
+            foreground: "#E6E9EF".to_string(),
+            font: "IBM Plex Sans".to_string(),
+            gtk_theme: "Adwaita-dark".to_string(),
+            icon_theme: "Papirus-Dark".to_string(),
+            cursor_theme: "Bibata-Modern-Classic".to_string(),
+        };
+
+        save_custom_profile_to(&tmp, profile.clone()).unwrap();
+        let loaded = load_custom_profiles_from(&tmp);
+        assert_eq!(loaded, vec![profile]);
+
+        delete_custom_profile_from(&tmp, "midnight-blue").unwrap();
+        assert!(load_custom_profiles_from(&tmp).is_empty());
+        let _ = fs::remove_file(&tmp);
     }
 }

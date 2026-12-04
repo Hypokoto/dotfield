@@ -57,8 +57,3 @@ rules = [
 micro_workers = 10
 macro_workers = 25
 bizarre_retry = 5
-
-[plugin]
-fetchers = []
-preloaders = []
-previewers = []

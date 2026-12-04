@@ -542,3 +542,6 @@ fi
 if [[ ! -s "${ZDOTDIR:-$HOME}/.zshrc.zwc" || "${ZDOTDIR:-$HOME}/.zshrc" -nt "${ZDOTDIR:-$HOME}/.zshrc.zwc" ]]; then
     { zcompile "${ZDOTDIR:-$HOME}/.zshrc" 2>/dev/null } &!
 fi
+
+# LifeOS shell layer (terminal): aliases, the herdr wrapper, the splash.
+[[ -f /home/hypokoto/.claude/LIFEOS/DOCUMENTATION/Terminal/zsh/lifeos.zsh ]] && source /home/hypokoto/.claude/LIFEOS/DOCUMENTATION/Terminal/zsh/lifeos.zsh

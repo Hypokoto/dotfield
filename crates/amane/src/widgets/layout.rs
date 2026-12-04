@@ -162,6 +162,9 @@ impl Widget for Layout {
         let child_areas = self.place(area);
 
         for (child, child_area) in self.children.iter().zip(child_areas) {
+            if !renderer.intersects_clip(child_area) {
+                continue;
+            }
             child.draw(renderer, child_area);
         }
     }

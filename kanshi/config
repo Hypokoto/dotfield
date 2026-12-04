@@ -8,11 +8,13 @@ profile undocked {
 profile docked-dual {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "HDMI-A-1" enable mode preferred position 1920,0
+    exec systemctl --user restart amane.service
 }
 
 profile docked-dp {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "DP-1" enable mode preferred position 1920,0
+    exec systemctl --user restart amane.service
 }
 
 profile undocked-60hz {
@@ -22,51 +24,59 @@ profile undocked-60hz {
 profile docked-dual-60hz {
     output eDP-1 enable mode 1920x1080@60.001 position 0,0
     output "HDMI-A-1" enable mode preferred position 1920,0
+    exec systemctl --user restart amane.service
 }
 
 profile docked-dp-60hz {
     output eDP-1 enable mode 1920x1080@60.001 position 0,0
     output "DP-1" enable mode preferred position 1920,0
+    exec systemctl --user restart amane.service
 }
 
 profile docked-mirror-hdmi {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "HDMI-A-1" enable mode preferred position 0,0
+    exec systemctl --user restart amane.service
 }
 
 profile docked-mirror-dp {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "DP-1" enable mode preferred position 0,0
+    exec systemctl --user restart amane.service
 }
 
 profile clamshell-hdmi {
     output "HDMI-A-1" enable mode preferred position 0,0
     output eDP-1 disable
+    exec systemctl --user restart amane.service
 }
 
 profile clamshell-dp {
     output "DP-1" enable mode preferred position 0,0
     output eDP-1 disable
+    exec systemctl --user restart amane.service
 }
 
 profile laptop-only-hdmi {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "HDMI-A-1" disable
+    exec systemctl --user restart amane.service
 }
 
 profile laptop-only-dp {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "DP-1" disable
+    exec systemctl --user restart amane.service
 }
 
 profile presentation-hdmi {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "HDMI-A-1" enable mode preferred position 1920,0
-    exec amane-msg presentation
+    exec sh -c "systemctl --user restart amane.service && amane-msg presentation"
 }
 
 profile presentation-dp {
     output eDP-1 enable mode 1920x1080@144.003 position 0,0
     output "DP-1" enable mode preferred position 1920,0
-    exec amane-msg presentation
+    exec sh -c "systemctl --user restart amane.service && amane-msg presentation"
 }

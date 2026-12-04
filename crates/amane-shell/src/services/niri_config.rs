@@ -3,11 +3,23 @@
 //! and validates with `niri validate` before reloading or reverting on failure.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use amane::Service;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NiriShortcutBind {
+    pub id: String,
+    pub file_name: String,
+    pub category: String,
+    pub key: String,
+    pub props: String,
+    pub action: String,
+    pub description: String,
+    pub line_idx: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NiriSettingsState {
@@ -36,6 +48,9 @@ pub struct NiriSettingsState {
     pub repeat_rate: u32,
     pub mouse_accel_speed: f64, // -1.0 to 1.0
 
+    // Compositor Keybindings
+    pub shortcuts: Vec<NiriShortcutBind>,
+
     // Status
     pub last_status: Option<String>,
 }
@@ -60,6 +75,7 @@ impl Default for NiriSettingsState {
             repeat_delay: 200,
             repeat_rate: 50,
             mouse_accel_speed: 0.0,
+            shortcuts: Vec::new(),
             last_status: None,
         }
     }
@@ -88,14 +104,18 @@ impl Service for NiriConfigService {
 }
 
 impl NiriConfigService {
-    fn conf_d_path() -> PathBuf {
+    fn conf_d_dir() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let dotfield_conf = PathBuf::from(&home)
-            .join("dev/projects/dotfield/compositor/niri/conf.d/99-amane-settings.kdl");
-        if dotfield_conf.parent().is_some_and(|p| p.exists()) {
-            return dotfield_conf;
+        let dotfield_dir =
+            PathBuf::from(&home).join("dev/projects/dotfield/compositor/niri/conf.d");
+        if dotfield_dir.exists() {
+            return dotfield_dir;
         }
-        PathBuf::from(&home).join(".config/niri/conf.d/99-amane-settings.kdl")
+        PathBuf::from(&home).join(".config/niri/conf.d")
+    }
+
+    fn conf_d_path() -> PathBuf {
+        Self::conf_d_dir().join("99-amane-settings.kdl")
     }
 
     fn master_config_path() -> PathBuf {
@@ -110,12 +130,39 @@ impl NiriConfigService {
 
     pub fn load_from_kdl(&mut self) {
         let path = Self::conf_d_path();
-        if !path.exists() {
-            return;
-        }
-        if let Ok(content) = fs::read_to_string(&path) {
+        if path.exists()
+            && let Ok(content) = fs::read_to_string(&path)
+        {
             self.parse_kdl_content(&content);
         }
+        self.state.shortcuts = parse_shortcuts_from_dir(&Self::conf_d_dir());
+    }
+
+    pub fn refresh_shortcuts() {
+        let parsed = parse_shortcuts_from_dir(&Self::conf_d_dir());
+        let mut svc = NiriConfigService::write();
+        if svc.state.shortcuts != parsed {
+            svc.state.shortcuts = parsed;
+            amane::request_frame();
+        }
+    }
+
+    pub fn update_shortcut_key(id: &str, new_key_raw: &str) -> Result<String, String> {
+        let msg = update_shortcut_key_in_dir(
+            &Self::conf_d_dir(),
+            &Self::master_config_path(),
+            id,
+            new_key_raw,
+            true,
+        )?;
+        let refreshed = parse_shortcuts_from_dir(&Self::conf_d_dir());
+        {
+            let mut svc = NiriConfigService::write();
+            svc.state.shortcuts = refreshed;
+            svc.state.last_status = Some(msg.clone());
+        }
+        amane::request_frame();
+        Ok(msg)
     }
 
     pub fn parse_kdl_content(&mut self, content: &str) {
@@ -348,6 +395,421 @@ impl NiriConfigService {
     }
 }
 
+const SHORTCUT_BIND_FILES: &[&str] = &["08-binds.kdl", "06-window-tiling.kdl", "07-floating.kdl"];
+
+pub fn parse_shortcuts_from_dir(conf_d_dir: &Path) -> Vec<NiriShortcutBind> {
+    let mut all = Vec::new();
+    for file_name in SHORTCUT_BIND_FILES {
+        let path = conf_d_dir.join(file_name);
+        if let Ok(content) = fs::read_to_string(&path) {
+            all.extend(parse_binds_kdl(file_name, &content));
+        }
+    }
+    all
+}
+
+pub fn parse_binds_kdl(file_name: &str, content: &str) -> Vec<NiriShortcutBind> {
+    let mut binds = Vec::new();
+    let mut in_binds = false;
+    let mut depth: i32 = 0;
+
+    for (line_idx, raw_line) in content.lines().enumerate() {
+        let (code, comment) = split_unquoted_comment(raw_line);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if !in_binds {
+            if trimmed.starts_with("binds") && trimmed.contains('{') {
+                in_binds = true;
+                depth = brace_delta(trimmed);
+            }
+            continue;
+        }
+
+        if depth == 1
+            && let Some(open_idx) = find_unquoted_char(trimmed, '{')
+            && let Some(close_idx) = rfind_unquoted_char(trimmed, '}')
+            && close_idx > open_idx
+        {
+            let lhs = trimmed[..open_idx].trim();
+            let action = trimmed[open_idx + 1..close_idx].trim().to_string();
+            let mut parts = lhs.split_whitespace();
+            if let Some(key) = parts.next() {
+                let props = parts.collect::<Vec<_>>().join(" ");
+                let description = derive_shortcut_description(comment, &action);
+                let category = classify_shortcut(file_name, &action);
+                binds.push(NiriShortcutBind {
+                    id: format!("{file_name}:{line_idx}"),
+                    file_name: file_name.to_string(),
+                    category,
+                    key: key.to_string(),
+                    props,
+                    action,
+                    description,
+                    line_idx,
+                });
+            }
+        }
+
+        depth += brace_delta(trimmed);
+        if depth <= 0 {
+            in_binds = false;
+            depth = 0;
+        }
+    }
+
+    binds
+}
+
+fn split_unquoted_comment(line: &str) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return (&line[..i], Some(line[i + 2..].trim()));
+        }
+        i += 1;
+    }
+    (line, None)
+}
+
+fn find_unquoted_char(s: &str, target: char) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == target {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn rfind_unquoted_char(s: &str, target: char) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut last = None;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == target {
+            last = Some(idx);
+        }
+    }
+    last
+}
+
+fn brace_delta(s: &str) -> i32 {
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut delta = 0;
+    for ch in s.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            if ch == '{' {
+                delta += 1;
+            } else if ch == '}' {
+                delta -= 1;
+            }
+        }
+    }
+    delta
+}
+
+fn strip_key_hint_prefix(comment: &str) -> &str {
+    if let Some((prefix, rest)) = comment.split_once(':') {
+        let p = prefix.trim();
+        let has_mod = p.contains('+')
+            || matches!(
+                p,
+                "Print" | "Super" | "Super_L" | "Super_R" | "XF86" | "Escape"
+            );
+        if has_mod && p.len() <= 28 && !rest.trim().is_empty() {
+            return rest.trim();
+        }
+    }
+    comment.trim()
+}
+
+fn derive_shortcut_description(comment: Option<&str>, action: &str) -> String {
+    if let Some(c) = comment {
+        let cleaned = strip_key_hint_prefix(c);
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+    humanize_niri_action(action)
+}
+
+fn humanize_niri_action(action: &str) -> String {
+    let clean = action.trim().trim_end_matches(';').trim();
+    if let Some(rest) = clean.strip_prefix("spawn ") {
+        if rest.contains("osd.sh\"") {
+            if let Some(arg) = rest.split_whitespace().last() {
+                return format!("OSD: {}", arg.trim_matches('"').replace('_', " "));
+            }
+        } else if rest.contains("amane-msg")
+            && let Some(arg) = rest.split_whitespace().last()
+        {
+            let target = arg.trim_matches('"').replace('-', " ");
+            return format!("Open {}", title_case_words(&target));
+        }
+        return format!("Run {}", rest.replace('"', ""));
+    }
+    let parts: Vec<&str> = clean.split_whitespace().collect();
+    if let Some((cmd, args)) = parts.split_first() {
+        let label = title_case_words(&cmd.replace('-', " "));
+        if args.is_empty() {
+            return label;
+        }
+        let arg_str = args.join(" ").replace('"', "");
+        return format!("{label} ({arg_str})");
+    }
+    clean.to_string()
+}
+
+fn title_case_words(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn classify_shortcut(file_name: &str, action: &str) -> String {
+    if action.contains("workspace") {
+        return "Workspaces".to_string();
+    }
+    if action.contains("screenshot.sh")
+        || action.contains("osd.sh")
+        || action.contains("lock.sh")
+        || action.contains("powermenu")
+        || action.contains("btop")
+        || action.contains("XF86")
+    {
+        return "System & Media".to_string();
+    }
+    if file_name == "06-window-tiling.kdl"
+        || file_name == "07-floating.kdl"
+        || action.contains("window")
+        || action.contains("column")
+    {
+        return "Windows & Tiling".to_string();
+    }
+    "Shell & Apps".to_string()
+}
+
+pub fn validate_shortcut_key_token(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Shortcut key cannot be empty".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | '"' | '\'' | ';'))
+    {
+        return Err("Shortcut cannot contain spaces, quotes, braces, or ';'".to_string());
+    }
+    if trimmed.starts_with('+') || trimmed.ends_with('+') || trimmed.contains("++") {
+        return Err("Invalid '+' placement in shortcut key".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn has_shortcut_modifier(combo: &str, modifier: &str) -> bool {
+    combo
+        .split('+')
+        .any(|part| part.trim().eq_ignore_ascii_case(modifier))
+}
+
+pub fn toggle_shortcut_modifier(combo: &str, modifier: &str) -> String {
+    const MOD_ORDER: &[&str] = &["Ctrl", "Mod", "Super", "Alt", "Shift"];
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return modifier.to_string();
+    }
+
+    let mut active_mods: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    for p in parts {
+        if let Some(&canonical) = MOD_ORDER.iter().find(|m| m.eq_ignore_ascii_case(p)) {
+            if !active_mods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(canonical))
+            {
+                active_mods.push(canonical.to_string());
+            }
+        } else {
+            keys.push(p.to_string());
+        }
+    }
+
+    if let Some(pos) = active_mods
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(modifier))
+    {
+        active_mods.remove(pos);
+    } else if let Some(&canonical) = MOD_ORDER.iter().find(|m| m.eq_ignore_ascii_case(modifier)) {
+        active_mods.push(canonical.to_string());
+    }
+
+    active_mods.sort_by_key(|m| {
+        MOD_ORDER
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(m))
+            .unwrap_or(99)
+    });
+
+    active_mods.extend(keys);
+    active_mods.join("+")
+}
+
+pub fn rewrite_bind_key_line(line: &str, old_key: &str, new_key: &str) -> Result<String, String> {
+    let valid_new = validate_shortcut_key_token(new_key)?;
+    let indent_len = line.len() - line.trim_start().len();
+    let trimmed = &line[indent_len..];
+    if !trimmed.starts_with(old_key) {
+        return Err(format!("Expected bind starting with '{old_key}'"));
+    }
+    let after = &trimmed[old_key.len()..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) && !after.starts_with('{') {
+        return Err(format!("Bind key mismatch for '{old_key}'"));
+    }
+    Ok(format!("{}{}{}", &line[..indent_len], valid_new, after))
+}
+
+fn update_shortcut_key_in_dir(
+    conf_d_dir: &Path,
+    master_config: &Path,
+    id: &str,
+    new_key_raw: &str,
+    run_niri: bool,
+) -> Result<String, String> {
+    let new_key = validate_shortcut_key_token(new_key_raw)?;
+    let shortcuts = parse_shortcuts_from_dir(conf_d_dir);
+    let target = shortcuts
+        .iter()
+        .find(|b| b.id == id)
+        .ok_or_else(|| "Shortcut entry not found".to_string())?
+        .clone();
+
+    if target.key == new_key {
+        return Ok(format!("Shortcut unchanged ({})", target.key));
+    }
+
+    if let Some(conflict) = shortcuts
+        .iter()
+        .find(|b| b.id != target.id && b.key.eq_ignore_ascii_case(&new_key))
+    {
+        return Err(format!(
+            "'{}' is already bound to {}",
+            conflict.key, conflict.description
+        ));
+    }
+
+    let file_path = conf_d_dir.join(&target.file_name);
+    let original_content =
+        fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let had_trailing_nl = original_content.ends_with('\n');
+    let mut lines: Vec<String> = original_content.lines().map(str::to_string).collect();
+    let orig_line = lines
+        .get(target.line_idx)
+        .ok_or_else(|| "Shortcut line index out of range".to_string())?;
+    lines[target.line_idx] = rewrite_bind_key_line(orig_line, &target.key, &new_key)?;
+
+    let mut updated = lines.join("\n");
+    if had_trailing_nl {
+        updated.push('\n');
+    }
+
+    let backup_path = file_path.with_extension("kdl.bak");
+    let _ = fs::copy(&file_path, &backup_path);
+    if let Err(e) = fs::write(&file_path, &updated) {
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!("Failed to write {}: {e}", target.file_name));
+    }
+
+    if run_niri {
+        match Command::new("niri")
+            .args(["validate", "-c", &master_config.to_string_lossy()])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let _ = Command::new("niri")
+                    .args(["msg", "action", "load-config-file"])
+                    .status();
+            }
+            Ok(out) => {
+                let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if backup_path.exists() {
+                    let _ = fs::copy(&backup_path, &file_path);
+                    let _ = fs::remove_file(&backup_path);
+                }
+                let short_err = err_msg.lines().next().unwrap_or("Invalid Niri keybind");
+                return Err(format!("Invalid keybind '{new_key}': {short_err}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    let _ = fs::remove_file(&backup_path);
+    Ok(format!("Updated '{}' to {}", target.description, new_key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +866,87 @@ mod tests {
         };
         let rendered = NiriConfigService::generate_kdl(&state);
         assert!(rendered.contains("animations {\n    off\n}"));
+    }
+
+    #[test]
+    fn test_parse_and_rewrite_niri_shortcuts() {
+        let kdl = r#"// test binds
+binds {
+    Mod+E { spawn "sh" "-c" "files"; } // Win+E: Run-or-Raise File Explorer
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "osd" "up"; }
+    Mod+F { maximize-window-to-edges; }
+}
+"#;
+        let binds = parse_binds_kdl("08-binds.kdl", kdl);
+        assert_eq!(binds.len(), 3);
+        assert_eq!(binds[0].key, "Mod+E");
+        assert_eq!(binds[0].description, "Run-or-Raise File Explorer");
+        assert_eq!(binds[1].props, "allow-when-locked=true");
+        assert_eq!(binds[2].description, "Maximize Window To Edges");
+
+        let rewritten = rewrite_bind_key_line(
+            "    XF86AudioRaiseVolume allow-when-locked=true { spawn \"osd\" \"up\"; } // vol",
+            "XF86AudioRaiseVolume",
+            "Mod+Up",
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            "    Mod+Up allow-when-locked=true { spawn \"osd\" \"up\"; } // vol"
+        );
+    }
+
+    #[test]
+    fn test_shortcut_update_conflict_and_modifier_toggle() {
+        assert_eq!(toggle_shortcut_modifier("Mod+E", "Shift"), "Mod+Shift+E");
+        assert_eq!(toggle_shortcut_modifier("Mod+Shift+E", "Shift"), "Mod+E");
+        assert_eq!(toggle_shortcut_modifier("Print", "Mod"), "Mod+Print");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "amane_shortcut_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("08-binds.kdl"),
+            "binds {\n    Mod+E { spawn \"files\"; } // Win+E: Files\n    Mod+Q { close-window; }\n}\n",
+        )
+        .unwrap();
+
+        let err = update_shortcut_key_in_dir(
+            &tmp,
+            &tmp.join("config.kdl"),
+            "08-binds.kdl:1",
+            "Mod+Q",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("already bound"));
+
+        let bad = update_shortcut_key_in_dir(
+            &tmp,
+            &tmp.join("config.kdl"),
+            "08-binds.kdl:1",
+            "Mod E",
+            false,
+        )
+        .unwrap_err();
+        assert!(bad.contains("spaces"));
+
+        let ok = update_shortcut_key_in_dir(
+            &tmp,
+            &tmp.join("config.kdl"),
+            "08-binds.kdl:1",
+            "Mod+O",
+            false,
+        )
+        .unwrap();
+        assert!(ok.contains("Mod+O"));
+        let disk = fs::read_to_string(tmp.join("08-binds.kdl")).unwrap();
+        assert!(disk.contains("    Mod+O { spawn \"files\"; } // Win+E: Files"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

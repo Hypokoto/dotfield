@@ -1011,6 +1011,7 @@ ensure_config_link_or_dir() {
 
 # Compositor Configurations
 if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
+    touch "${SCRIPT_DIR}/compositor/niri/conf.d/99-amane-settings.kdl"
     ensure_config_link_or_dir "${SCRIPT_DIR}/compositor/niri" "${HOME}/.config/niri"
 fi
 
@@ -1083,11 +1084,37 @@ if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
     fi
     ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/amane.service" "${HOME}/.config/systemd/user/amane.service"
     ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/kanshi.service" "${HOME}/.config/systemd/user/kanshi.service"
+    if [[ -f "${SCRIPT_DIR}/systemd/user/app.slice.d/10-oomd.conf" ]]; then
+        if [[ "${DRY_RUN}" != true ]]; then
+            mkdir -p "${HOME}/.config/systemd/user/app.slice.d" 2>/dev/null || true
+        fi
+        ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/app.slice.d/10-oomd.conf" "${HOME}/.config/systemd/user/app.slice.d/10-oomd.conf"
+    fi
     if [[ -f "${HOME}/.config/systemd/user/amane.service" ]]; then
         if [[ ! -e "${HOME}/.config/systemd/user/dotfield-shell.service" || -L "${HOME}/.config/systemd/user/dotfield-shell.service" ]]; then
             if [[ "${DRY_RUN}" != true ]]; then
                 ln -sf amane.service "${HOME}/.config/systemd/user/dotfield-shell.service" 2>/dev/null || true
             fi
+        fi
+    fi
+
+    # System-level systemd-oomd & zram-generator drop-ins (requires sudo)
+    if [[ "${DRY_RUN}" == true ]]; then
+        info "[dry-run] sudo install -m 0644 -D ${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf /etc/systemd/oomd.conf.d/10-dotfield.conf"
+        info "[dry-run] sudo install -m 0644 -D ${SCRIPT_DIR}/systemd/system/zram-generator.conf /etc/systemd/zram-generator.conf"
+        info "[dry-run] sudo systemctl enable --now systemd-oomd.service"
+    elif command -v sudo >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" ]]; then
+        if run_sudo mkdir -p /etc/systemd/oomd.conf.d \
+            && run_sudo cp "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" /etc/systemd/oomd.conf.d/10-dotfield.conf \
+            && run_sudo chmod 0644 /etc/systemd/oomd.conf.d/10-dotfield.conf; then
+            if [[ -f "${SCRIPT_DIR}/systemd/system/zram-generator.conf" ]]; then
+                run_sudo cp "${SCRIPT_DIR}/systemd/system/zram-generator.conf" /etc/systemd/zram-generator.conf \
+                    && run_sudo chmod 0644 /etc/systemd/zram-generator.conf || true
+            fi
+            run_sudo systemctl enable --now systemd-oomd.service 2>/dev/null || true
+            success "Configured systemd-oomd + zram-generator"
+        else
+            warn "Skipped system-level systemd-oomd setup (sudo permissions required)"
         fi
     fi
 fi

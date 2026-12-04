@@ -180,26 +180,39 @@ impl Default for TerminalSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NightLightMode {
+    #[default]
+    Manual,
+    Schedule,
+    Location,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NightLightSettings {
     pub enabled: bool,
-    pub mode: String,
+    pub mode: NightLightMode,
     pub night_temp: u32,
     pub day_temp: u32,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    pub sunrise: String,
+    pub sunset: String,
 }
 
 impl Default for NightLightSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: "manual".to_string(),
+            mode: NightLightMode::Manual,
             night_temp: 4000,
             day_temp: 6500,
             latitude: None,
             longitude: None,
+            sunrise: "06:30".to_string(),
+            sunset: "18:30".to_string(),
         }
     }
 }

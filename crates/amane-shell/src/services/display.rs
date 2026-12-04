@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use amane::Service;
 use niri_ipc::{
     ConfiguredMode, ConfiguredPosition, ModeToSet, OutputAction, PositionToSet, ScaleToSet,
-    VrrToSet,
+    Transform, VrrToSet,
 };
 
 use crate::services::niri::NiriService;
@@ -45,11 +45,39 @@ pub struct SafeModePending {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum TopologyState {
+    #[default]
+    Idle,
+    PendingConfirmation(SafeModePending),
+    Applied(String),
+    Error(String),
+}
+
 pub struct DisplayTopologyService {
     pub outputs: Vec<OutputState>,
     pub selected_output: String,
-    pub safe_mode: Option<SafeModePending>,
-    pub status_message: Option<String>,
+    pub topology_state: TopologyState,
+}
+
+impl DisplayTopologyService {
+    pub fn pending_safe_mode(&self) -> Option<&SafeModePending> {
+        match &self.topology_state {
+            TopologyState::PendingConfirmation(safe) => Some(safe),
+            _ => None,
+        }
+    }
+
+    pub fn status_message(&self) -> Option<String> {
+        match &self.topology_state {
+            TopologyState::Idle => None,
+            TopologyState::PendingConfirmation(safe) => Some(format!(
+                "Applied to {} - confirm within {}s",
+                safe.output_name, safe.remaining_secs
+            )),
+            TopologyState::Applied(msg) | TopologyState::Error(msg) => Some(msg.clone()),
+        }
+    }
 }
 
 impl Service for DisplayTopologyService {
@@ -57,8 +85,7 @@ impl Service for DisplayTopologyService {
         let mut svc = Self {
             outputs: Vec::new(),
             selected_output: String::new(),
-            safe_mode: None,
-            status_message: None,
+            topology_state: TopologyState::Idle,
         };
         svc.refresh_outputs_internal();
         if let Some(first) = svc.outputs.first() {
@@ -75,15 +102,15 @@ impl Service for DisplayTopologyService {
         let mut changed = false;
 
         // 1. Check Safe Mode countdown timer
-        if let Some(ref mut safe) = self.safe_mode {
+        if let TopologyState::PendingConfirmation(ref mut safe) = self.topology_state {
             let now = Instant::now();
             if now >= safe.expires_at {
                 // Timer expired -> auto-revert
                 let output = safe.output_name.clone();
                 let (prev_w, prev_h, prev_ref) = safe.previous_mode;
                 let prev_scale = safe.previous_scale;
-                self.safe_mode = None;
-                self.status_message = Some("Settings reverted automatically".to_string());
+                self.topology_state =
+                    TopologyState::Applied("Settings reverted automatically".to_string());
 
                 let _ = NiriService::configure_output(
                     output.clone(),
@@ -208,12 +235,21 @@ impl DisplayTopologyService {
         let mut svc = DisplayTopologyService::write();
         let cur_state = svc.outputs.iter().find(|o| o.name == output).cloned();
 
-        let previous_mode = if let Some(ref st) = cur_state {
-            (st.width, st.height, Some(st.refresh_hz))
-        } else {
-            (1920, 1080, Some(60.0))
+        // Preserve original confirmed mode/scale if already in PendingConfirmation for this output
+        let (previous_mode, previous_scale) = match &svc.topology_state {
+            TopologyState::PendingConfirmation(existing) if existing.output_name == output => {
+                (existing.previous_mode, existing.previous_scale)
+            }
+            _ => {
+                let pm = if let Some(ref st) = cur_state {
+                    (st.width, st.height, Some(st.refresh_hz))
+                } else {
+                    (1920, 1080, Some(60.0))
+                };
+                let ps = cur_state.as_ref().map(|s| s.scale).unwrap_or(1.0);
+                (pm, ps)
+            }
         };
-        let previous_scale = cur_state.as_ref().map(|s| s.scale).unwrap_or(1.0);
 
         let action = OutputAction::Mode {
             mode: ModeToSet::Specific(ConfiguredMode {
@@ -224,17 +260,17 @@ impl DisplayTopologyService {
         };
 
         if NiriService::configure_output(output.to_string(), action).is_ok() {
-            svc.safe_mode = Some(SafeModePending {
+            svc.topology_state = TopologyState::PendingConfirmation(SafeModePending {
                 output_name: output.to_string(),
                 previous_mode,
                 previous_scale,
                 remaining_secs: 12,
                 expires_at: Instant::now() + Duration::from_secs(12),
             });
-            svc.status_message = Some(format!("Applied {width}x{height} - confirm within 12s"));
             svc.refresh_outputs_internal();
         } else {
-            svc.status_message = Some("Failed to apply display mode via Niri IPC".to_string());
+            svc.topology_state =
+                TopologyState::Error("Failed to apply display mode via Niri IPC".to_string());
         }
         amane::request_frame();
     }
@@ -245,10 +281,10 @@ impl DisplayTopologyService {
             scale: ScaleToSet::Specific(scale),
         };
         if NiriService::configure_output(output.to_string(), action).is_ok() {
-            svc.status_message = Some(format!("Scale set to {scale:.2}x"));
+            svc.topology_state = TopologyState::Applied(format!("Scale set to {scale:.2}x"));
             svc.refresh_outputs_internal();
         } else {
-            svc.status_message = Some("Failed to apply display scale".to_string());
+            svc.topology_state = TopologyState::Error("Failed to apply display scale".to_string());
         }
         amane::request_frame();
     }
@@ -262,13 +298,13 @@ impl DisplayTopologyService {
             },
         };
         if NiriService::configure_output(output.to_string(), action).is_ok() {
-            svc.status_message = Some(format!(
+            svc.topology_state = TopologyState::Applied(format!(
                 "VRR {}",
                 if enabled { "enabled" } else { "disabled" }
             ));
             svc.refresh_outputs_internal();
         } else {
-            svc.status_message = Some("Failed to toggle VRR".to_string());
+            svc.topology_state = TopologyState::Error("Failed to toggle VRR".to_string());
         }
         amane::request_frame();
     }
@@ -279,24 +315,28 @@ impl DisplayTopologyService {
             position: PositionToSet::Specific(ConfiguredPosition { x, y }),
         };
         if NiriService::configure_output(output.to_string(), action).is_ok() {
-            svc.status_message = Some(format!("Position set to ({x}, {y})"));
+            svc.topology_state = TopologyState::Applied(format!("Position set to ({x}, {y})"));
             svc.refresh_outputs_internal();
         } else {
-            svc.status_message = Some("Failed to apply output position".to_string());
+            svc.topology_state =
+                TopologyState::Error("Failed to apply output position".to_string());
         }
         amane::request_frame();
     }
 
     pub fn confirm_safe_mode() {
         let mut svc = DisplayTopologyService::write();
-        svc.safe_mode = None;
-        svc.status_message = Some("Display configuration confirmed".to_string());
-        amane::request_frame();
+        if matches!(svc.topology_state, TopologyState::PendingConfirmation(_)) {
+            svc.topology_state =
+                TopologyState::Applied("Display configuration confirmed".to_string());
+            amane::request_frame();
+        }
     }
 
     pub fn revert_safe_mode() {
         let mut svc = DisplayTopologyService::write();
-        if let Some(safe) = svc.safe_mode.take() {
+        let prev = std::mem::replace(&mut svc.topology_state, TopologyState::Idle);
+        if let TopologyState::PendingConfirmation(safe) = prev {
             let output = safe.output_name;
             let (prev_w, prev_h, prev_ref) = safe.previous_mode;
             let prev_scale = safe.previous_scale;
@@ -317,10 +357,37 @@ impl DisplayTopologyService {
                     scale: ScaleToSet::Specific(prev_scale),
                 },
             );
-            svc.status_message = Some("Reverted to previous display mode".to_string());
+            svc.topology_state =
+                TopologyState::Applied("Reverted to previous display mode".to_string());
             svc.refresh_outputs_internal();
         }
         amane::request_frame();
+    }
+
+    pub fn apply_transform(output: &str, label: &str) {
+        let Some(transform) = parse_transform(label) else {
+            return;
+        };
+        let mut svc = DisplayTopologyService::write();
+        let action = OutputAction::Transform { transform };
+        if NiriService::configure_output(output.to_string(), action).is_ok() {
+            svc.topology_state = TopologyState::Applied(format!("Rotation set to {label}"));
+            svc.refresh_outputs_internal();
+        } else {
+            svc.topology_state =
+                TopologyState::Error("Failed to apply output rotation".to_string());
+        }
+        amane::request_frame();
+    }
+}
+
+pub fn parse_transform(label: &str) -> Option<Transform> {
+    match label {
+        "Normal" | "normal" | "0" => Some(Transform::Normal),
+        "90" | "90°" => Some(Transform::_90),
+        "180" | "180°" => Some(Transform::_180),
+        "270" | "270°" => Some(Transform::_270),
+        _ => None,
     }
 }
 
@@ -356,5 +423,24 @@ mod tests {
         assert_eq!(safe.output_name, "eDP-1");
         assert_eq!(safe.remaining_secs, 12);
         assert_eq!(safe.previous_mode.0, 1920);
+    }
+
+    #[test]
+    fn test_parse_transform() {
+        assert_eq!(parse_transform("Normal"), Some(Transform::Normal));
+        assert_eq!(parse_transform("90°"), Some(Transform::_90));
+        assert_eq!(parse_transform("180°"), Some(Transform::_180));
+        assert_eq!(parse_transform("270°"), Some(Transform::_270));
+        assert_eq!(parse_transform("invalid"), None);
+    }
+
+    #[test]
+    fn test_topology_state_confirm_noop_when_idle() {
+        DisplayTopologyService::write().topology_state = TopologyState::Idle;
+        DisplayTopologyService::confirm_safe_mode();
+        assert_eq!(
+            DisplayTopologyService::read().topology_state,
+            TopologyState::Idle
+        );
     }
 }

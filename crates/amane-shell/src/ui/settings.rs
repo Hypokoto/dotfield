@@ -7,15 +7,17 @@ use std::time::Duration;
 
 use amane::{
     Align, Color, Column, Horizontal, Key, Keyboard, Layer, LayerWindow, Margin, OutputTarget,
-    Padding, Parent, Pointer, Rectangle, Row, ScrollArea, Service, Shadow, Text, Vertical, Weight,
-    Widget, Zone,
+    Padding, Parent, Pointer, Rectangle, Row, ScrollArea, Service, Shadow, Text, TextInput,
+    Vertical, Weight, Widget, Zone,
 };
 
 use crate::config::ConfigService;
 use crate::services::appearance::{AppearanceService, PROFILES};
 use crate::services::display::DisplayTopologyService;
 use crate::services::night_light::NightLightService;
-use crate::services::niri_config::NiriConfigService;
+use crate::services::niri_config::{
+    NiriConfigService, has_shortcut_modifier, toggle_shortcut_modifier,
+};
 use crate::services::palettes::{PALETTE_FAMILIES, PALETTES};
 use crate::services::telemetry::TelemetryService;
 use crate::ui::animation::panel_motion;
@@ -75,6 +77,56 @@ fn pad_sym(h: f32, v: f32) -> Padding {
     pad(v, h, v, h)
 }
 
+fn format_wallpaper_label(name: &str) -> String {
+    if name.chars().count() > 22 {
+        format!("{}…", name.chars().take(21).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
+
+fn wallpaper_card_height(count: usize) -> f32 {
+    let rows = count.div_ceil(3);
+    56.0 + (rows as f32 * 38.0) + (rows.saturating_sub(1) as f32 * 8.0)
+}
+
+/// Packs widgets into rows of `cols` items and returns `(grid_column, total_grid_height)`.
+fn adaptive_grid(
+    items: Vec<Box<dyn Widget>>,
+    cols: usize,
+    row_h: f32,
+    gap: f32,
+) -> (Box<dyn Widget>, f32) {
+    let cols = cols.max(1);
+    let mut grid_rows: Vec<Box<dyn Widget>> = Vec::new();
+    let mut row_items: Vec<Box<dyn Widget>> = Vec::new();
+    for item in items {
+        row_items.push(item);
+        if row_items.len() == cols {
+            grid_rows.push(Box::new(Row::new(std::mem::take(&mut row_items)).gap(gap)));
+        }
+    }
+    if !row_items.is_empty() {
+        grid_rows.push(Box::new(Row::new(row_items).gap(gap)));
+    }
+    let num_rows = grid_rows.len();
+    let total_h = if num_rows == 0 {
+        0.0
+    } else {
+        (num_rows as f32 * row_h) + (num_rows.saturating_sub(1) as f32 * gap)
+    };
+    (Box::new(Column::new(grid_rows).gap(gap)), total_h)
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let hex = s.trim();
+    if !hex.starts_with('#') {
+        return false;
+    }
+    let digits = &hex[1..];
+    (digits.len() == 6 || digits.len() == 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
     #[default]
@@ -116,6 +168,21 @@ impl SettingsCategory {
             Self::Input => "input",
             Self::AudioBluetooth => "audio-bluetooth",
             Self::SystemPower => "system-power",
+        }
+    }
+
+    pub fn scroll_id(&self) -> &'static str {
+        match self {
+            Self::Appearance => "settings_scroll_appearance",
+            Self::Display => "settings_scroll_display",
+            Self::ShellBar => "settings_scroll_shell_bar",
+            Self::Workspaces => "settings_scroll_workspaces",
+            Self::Animations => "settings_scroll_animations",
+            Self::WindowRules => "settings_scroll_window_rules",
+            Self::Shortcuts => "settings_scroll_shortcuts",
+            Self::Input => "settings_scroll_input",
+            Self::AudioBluetooth => "settings_scroll_audio_bt",
+            Self::SystemPower => "settings_scroll_system_power",
         }
     }
 
@@ -184,20 +251,54 @@ impl SettingsCategory {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShortcutEditState {
+    #[default]
+    Idle,
+    Editing {
+        id: String,
+        draft: String,
+    },
+}
+
 pub struct SettingsService {
     pub open: bool,
     pub selected: SettingsCategory,
     pub search_query: String,
     pub status_message: Option<(String, bool)>,
+    pub shortcut_edit: ShortcutEditState,
+    pub shortcut_filter: String,
+    pub custom_bg: String,
+    pub custom_surface: String,
+    pub custom_accent: String,
+    pub custom_text: String,
+    pub custom_scheme_error: Option<String>,
+    pub profile_name_draft: String,
+    pub sunrise_draft: String,
+    pub sunset_draft: String,
+    pub power_profile: String,
 }
 
 impl Service for SettingsService {
     fn new() -> Self {
+        let manifest = &ConfigService::read().manifest;
+        let pal = &manifest.palette;
         Self {
             open: false,
             selected: SettingsCategory::Appearance,
             search_query: String::new(),
             status_message: None,
+            shortcut_edit: ShortcutEditState::Idle,
+            shortcut_filter: "All".to_string(),
+            custom_bg: pal.background.clone(),
+            custom_surface: pal.surface.clone(),
+            custom_accent: pal.accent.clone(),
+            custom_text: pal.foreground.clone(),
+            custom_scheme_error: None,
+            profile_name_draft: String::new(),
+            sunrise_draft: manifest.night_light.sunrise.clone(),
+            sunset_draft: manifest.night_light.sunset.clone(),
+            power_profile: detect_power_profile(),
         }
     }
 
@@ -206,7 +307,182 @@ impl Service for SettingsService {
     }
 }
 
+fn detect_power_profile() -> String {
+    std::process::Command::new("powerprofilesctl")
+        .arg("get")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "balanced".to_string())
+}
+
+fn set_power_profile(profile: &str) {
+    let ok = std::process::Command::new("powerprofilesctl")
+        .args(["set", profile])
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut svc = SettingsService::write();
+    if ok {
+        svc.power_profile = profile.to_string();
+        svc.status_message = Some((format!("Power profile set to {profile}"), false));
+    } else {
+        svc.status_message = Some((
+            "powerprofilesctl unavailable or failed to switch profile".to_string(),
+            true,
+        ));
+    }
+    amane::request_frame();
+}
+
+fn reset_section(cat: SettingsCategory) {
+    match cat {
+        SettingsCategory::Appearance => {
+            AppearanceService::apply_rice_profile(&PROFILES[0]);
+            let pal = &ConfigService::read().manifest.palette;
+            let mut svc = SettingsService::write();
+            svc.custom_bg = pal.background.clone();
+            svc.custom_surface = pal.surface.clone();
+            svc.custom_accent = pal.accent.clone();
+            svc.custom_text = pal.foreground.clone();
+            svc.custom_scheme_error = None;
+            svc.status_message = Some((
+                "Reset Appearance to Cyber Synthwave defaults".to_string(),
+                false,
+            ));
+        }
+        SettingsCategory::Display => {
+            let def = crate::config::NightLightSettings::default();
+            let _ = ConfigService::update_and_save(|m| {
+                m.night_light = def.clone();
+            });
+            NightLightService::sync_with_manifest();
+            let mut svc = SettingsService::write();
+            svc.sunrise_draft = def.sunrise;
+            svc.sunset_draft = def.sunset;
+            svc.status_message =
+                Some(("Reset Night Light settings to defaults".to_string(), false));
+        }
+        SettingsCategory::ShellBar => {
+            let def = crate::config::ShellManifest::default();
+            let _ = ConfigService::update_and_save(|m| {
+                m.bar = def.bar.clone();
+            });
+            SettingsService::write().status_message =
+                Some(("Reset Shell & Bar settings to defaults".to_string(), false));
+        }
+        SettingsCategory::Workspaces => {
+            let def = crate::services::niri_config::NiriSettingsState::default();
+            let _ = NiriConfigService::update_and_validate(|cfg| {
+                cfg.gaps = def.gaps;
+                cfg.default_column_width = def.default_column_width;
+                cfg.center_focused_column = def.center_focused_column;
+            });
+            SettingsService::write().status_message = Some((
+                "Reset Workspaces & Layout settings to defaults".to_string(),
+                false,
+            ));
+        }
+        SettingsCategory::Animations => {
+            let def = crate::services::niri_config::NiriSettingsState::default();
+            let _ = NiriConfigService::update_and_validate(|cfg| {
+                cfg.animations_enabled = def.animations_enabled;
+                cfg.animation_duration_ms = def.animation_duration_ms;
+                cfg.animation_curve = def.animation_curve;
+            });
+            SettingsService::write().status_message =
+                Some(("Reset Animations to defaults".to_string(), false));
+        }
+        SettingsCategory::WindowRules => {
+            let def = crate::services::niri_config::NiriSettingsState::default();
+            let _ = NiriConfigService::update_and_validate(|cfg| {
+                cfg.border_width = def.border_width;
+                cfg.corner_radius = def.corner_radius;
+                cfg.active_window_opacity = def.active_window_opacity;
+            });
+            SettingsService::write().status_message =
+                Some(("Reset Window Rules to defaults".to_string(), false));
+        }
+        SettingsCategory::Input => {
+            let def = crate::services::niri_config::NiriSettingsState::default();
+            let _ = NiriConfigService::update_and_validate(|cfg| {
+                cfg.natural_scroll = def.natural_scroll;
+                cfg.tap_to_click = def.tap_to_click;
+                cfg.dwt = def.dwt;
+                cfg.repeat_delay = def.repeat_delay;
+                cfg.repeat_rate = def.repeat_rate;
+                cfg.mouse_accel_speed = def.mouse_accel_speed;
+            });
+            SettingsService::write().status_message =
+                Some(("Reset Input & Peripherals to defaults".to_string(), false));
+        }
+        SettingsCategory::SystemPower => {
+            let def = crate::config::ShellManifest::default();
+            let _ = ConfigService::update_and_save(|m| {
+                m.osd = def.osd.clone();
+            });
+            SettingsService::write().status_message =
+                Some(("Reset System & Power timers to defaults".to_string(), false));
+        }
+        SettingsCategory::Shortcuts => {
+            NiriConfigService::refresh_shortcuts();
+            SettingsService::write().status_message =
+                Some(("Reloaded Niri shortcuts from disk".to_string(), false));
+        }
+        SettingsCategory::AudioBluetooth => {
+            SettingsService::write().status_message =
+                Some(("Audio & Bluetooth use live system state".to_string(), false));
+        }
+    }
+    amane::request_frame();
+}
+
+fn start_shortcut_edit(id: &str, current_key: &str) {
+    TextInput::set_text("shortcut-key-input", current_key);
+    let mut svc = SettingsService::write();
+    svc.shortcut_edit = ShortcutEditState::Editing {
+        id: id.to_string(),
+        draft: current_key.to_string(),
+    };
+    svc.status_message = None;
+    amane::request_frame();
+}
+
+fn cancel_shortcut_edit() -> bool {
+    let was_editing = {
+        let mut svc = SettingsService::write();
+        let active = matches!(svc.shortcut_edit, ShortcutEditState::Editing { .. });
+        svc.shortcut_edit = ShortcutEditState::Idle;
+        active
+    };
+    if was_editing {
+        amane::clear_focus();
+        amane::request_frame();
+    }
+    was_editing
+}
+
+fn commit_shortcut_edit(id: &str, raw_key: &str) {
+    match NiriConfigService::update_shortcut_key(id, raw_key) {
+        Ok(msg) => {
+            let mut svc = SettingsService::write();
+            svc.shortcut_edit = ShortcutEditState::Idle;
+            svc.status_message = Some((msg, false));
+            amane::clear_focus();
+            amane::request_frame();
+        }
+        Err(err) => {
+            let mut svc = SettingsService::write();
+            svc.status_message = Some((err, true));
+            amane::request_frame();
+        }
+    }
+}
+
 pub fn open() {
+    AppearanceService::refresh_wallpapers();
+    NiriConfigService::refresh_shortcuts();
     let mut svc = SettingsService::write();
     svc.open = true;
     drop(svc);
@@ -214,10 +490,14 @@ pub fn open() {
 }
 
 pub fn open_category(cat: SettingsCategory) {
+    AppearanceService::refresh_wallpapers();
+    NiriConfigService::refresh_shortcuts();
     let mut svc = SettingsService::write();
     svc.open = true;
     svc.selected = cat;
+    svc.shortcut_edit = ShortcutEditState::Idle;
     drop(svc);
+    amane::clear_focus();
     ModalManager::open_exclusive(ModalType::Settings);
 }
 
@@ -225,16 +505,27 @@ pub fn close() {
     let mut svc = SettingsService::write();
     svc.open = false;
     svc.status_message = None;
+    svc.shortcut_edit = ShortcutEditState::Idle;
+    drop(svc);
+    amane::clear_focus();
 }
 
 pub fn toggle() {
     let is_open = {
         let mut svc = SettingsService::write();
         svc.open = !svc.open;
+        if !svc.open {
+            svc.shortcut_edit = ShortcutEditState::Idle;
+            svc.status_message = None;
+        }
         svc.open
     };
     if is_open {
+        AppearanceService::refresh_wallpapers();
+        NiriConfigService::refresh_shortcuts();
         ModalManager::open_exclusive(ModalType::Settings);
+    } else {
+        amane::clear_focus();
     }
 }
 
@@ -263,7 +554,7 @@ pub fn settings_overlay() -> LayerWindow {
     // 1. Sidebar Navigation
     let mut nav_items: Vec<Box<dyn Widget>> = Vec::new();
 
-    // Search input display badge
+    // Interactive sidebar search input
     let search_badge = Rectangle::new()
         .width(Parent)
         .height(34.0)
@@ -271,7 +562,8 @@ pub fn settings_overlay() -> LayerWindow {
         .fill(tokens.surface_elevated)
         .border(1.0, tokens.border_specular)
         .shadow(clay_inset_shadow())
-        .padding(pad_sym(10.0, 6.0))
+        .padding(pad_sym(10.0, 0.0))
+        .align_child(Align::Start, Align::Center)
         .child(
             Row::new(vec![
                 Box::new(
@@ -282,22 +574,20 @@ pub fn settings_overlay() -> LayerWindow {
                         .tight(),
                 ),
                 Box::new(
-                    Text::new(if search.is_empty() {
-                        "Filter settings...".to_string()
-                    } else {
-                        search.clone()
-                    })
-                    .size(typography::SECONDARY)
-                    .color(if search.is_empty() {
-                        tokens.text_muted
-                    } else {
-                        tokens.text_primary
-                    })
-                    .font(&tokens.font_sans),
+                    TextInput::new("settings-search-input")
+                        .width(Parent)
+                        .placeholder("Filter settings...")
+                        .size(typography::SECONDARY)
+                        .color(tokens.text_primary)
+                        .on_change(|q| {
+                            SettingsService::write().search_query = q;
+                            amane::request_frame();
+                        }),
                 ),
             ])
             .gap(spacing::GAP_SM)
-            .align(Align::Center),
+            .align(Align::Center)
+            .width(Parent),
         );
     nav_items.push(Box::new(search_badge));
 
@@ -326,8 +616,16 @@ pub fn settings_overlay() -> LayerWindow {
             .cursor(Pointer)
             .padding(pad_sym(12.0, 7.0))
             .on_click(move |_| {
-                let mut s = SettingsService::write();
-                s.selected = cat;
+                {
+                    let mut s = SettingsService::write();
+                    s.selected = cat;
+                    s.shortcut_edit = ShortcutEditState::Idle;
+                    s.status_message = None;
+                }
+                amane::clear_focus();
+                if cat == SettingsCategory::Shortcuts {
+                    NiriConfigService::refresh_shortcuts();
+                }
             })
             .child(
                 Row::new(vec![
@@ -426,6 +724,50 @@ pub fn settings_overlay() -> LayerWindow {
         close,
     );
 
+    let header_status = SettingsService::read().status_message.clone();
+    let status_widget: Box<dyn Widget> = if let Some((msg, is_err)) = header_status {
+        Box::new(
+            Text::new(msg)
+                .size(typography::CAPTION)
+                .color(if is_err {
+                    tokens.danger
+                } else {
+                    tokens.success
+                })
+                .font(&tokens.font_sans),
+        )
+    } else {
+        Box::new(
+            Text::new(format!("Section: {}", selected_cat.name()))
+                .size(typography::CAPTION)
+                .color(tokens.text_muted)
+                .font(&tokens.font_sans),
+        )
+    };
+
+    let reset_section_btn = Rectangle::new()
+        .width(116.0)
+        .height(26.0)
+        .radius(radius::PILL)
+        .fill(tokens.surface_elevated)
+        .border(1.0, tokens.border_specular)
+        .padding(pad_sym(10.0, 0.0))
+        .align_child(Align::Center, Align::Center)
+        .cursor(Pointer)
+        .on_click(move |_| reset_section(selected_cat))
+        .child(
+            Text::new("Reset Section")
+                .size(typography::CAPTION)
+                .weight(Weight::Medium)
+                .color(tokens.text_secondary)
+                .font(&tokens.font_sans),
+        );
+
+    let action_bar = Row::new(vec![status_widget, Box::new(reset_section_btn)])
+        .justify(amane::SpaceBetween)
+        .align(Align::Center)
+        .width(Parent);
+
     let detail_content = match selected_cat {
         SettingsCategory::Appearance => render_appearance_tab(&manifest, &tokens),
         SettingsCategory::Display => render_display_tab(&tokens),
@@ -449,6 +791,7 @@ pub fn settings_overlay() -> LayerWindow {
         .child(
             Column::new(vec![
                 Box::new(header_card),
+                Box::new(action_bar),
                 Box::new(
                     Rectangle::new()
                         .width(Parent)
@@ -456,12 +799,12 @@ pub fn settings_overlay() -> LayerWindow {
                         .fill(tokens.border_specular),
                 ),
                 Box::new(
-                    ScrollArea::new("settings_detail_scroll", Column::new(vec![detail_content]))
+                    ScrollArea::new(selected_cat.scroll_id(), Column::new(vec![detail_content]))
                         .width(Parent)
                         .height(Parent),
                 ),
             ])
-            .gap(14.0)
+            .gap(12.0)
             .width(Parent)
             .height(Parent),
         );
@@ -514,7 +857,7 @@ pub fn settings_overlay() -> LayerWindow {
             Keyboard::None
         })
         .on_key(|key| {
-            if key == Key::Escape {
+            if key == Key::Escape && !cancel_shortcut_edit() {
                 close();
             }
         })
@@ -940,9 +1283,14 @@ fn render_appearance_tab(
         }
     }
 
+    let profile_rows_count = profile_grid_rows.len();
+    let profiles_card_h = 58.0
+        + (profile_rows_count as f32 * 68.0)
+        + (profile_rows_count.saturating_sub(1) as f32 * 10.0);
+
     let profiles_card = Rectangle::new()
         .width(Parent)
-        .height(276.0)
+        .height(profiles_card_h)
         .radius(radius::IOS_WIDGET_SM)
         .fill(tokens.surface)
         .border(1.0, tokens.border_specular)
@@ -975,6 +1323,215 @@ fn render_appearance_tab(
         );
     rows.push(Box::new(profiles_card));
 
+    // 1b. Save / Load Custom Rice Profiles
+    let custom_profiles = AppearanceService::read().custom_profiles.clone();
+    let mut custom_rows: Vec<Box<dyn Widget>> = Vec::new();
+    for cp in &custom_profiles {
+        let cp_apply = cp.clone();
+        let cp_del_id = cp.id.clone();
+        let cp_accent = {
+            let h = cp.accent.trim_start_matches('#');
+            if h.len() == 6 {
+                let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(120);
+                let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(120);
+                let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(200);
+                Color::rgb(r, g, b)
+            } else {
+                tokens.accent
+            }
+        };
+        let row = Rectangle::new()
+            .width(Parent)
+            .height(42.0)
+            .radius(CLAY_TILE_RADIUS)
+            .fill(tokens.surface_elevated)
+            .border(1.0, tokens.border_specular)
+            .padding(pad_sym(10.0, 0.0))
+            .align_child(Align::Start, Align::Center)
+            .child(
+                Row::new(vec![
+                    Box::new(
+                        Row::new(vec![
+                            Box::new(
+                                Rectangle::new()
+                                    .width(12.0)
+                                    .height(12.0)
+                                    .radius(radius::PILL)
+                                    .fill(cp_accent),
+                            ),
+                            Box::new(
+                                Text::new(truncate_ellipsis(&cp.name, 26))
+                                    .size(typography::SECONDARY)
+                                    .weight(Weight::SemiBold)
+                                    .color(tokens.text_primary)
+                                    .font(&tokens.font_sans),
+                            ),
+                            Box::new(
+                                Text::new(format!("{} • {}", cp.style, cp.accent))
+                                    .size(typography::CAPTION)
+                                    .color(tokens.text_muted)
+                                    .font(&tokens.font_mono),
+                            ),
+                        ])
+                        .gap(8.0)
+                        .align(Align::Center),
+                    ),
+                    Box::new(
+                        Row::new(vec![
+                            Box::new(
+                                Rectangle::new()
+                                    .width(68.0)
+                                    .height(28.0)
+                                    .radius(radius::SM)
+                                    .fill(tokens.surface_active)
+                                    .border(1.0, tokens.border_focus)
+                                    .padding(pad_sym(8.0, 0.0))
+                                    .align_child(Align::Center, Align::Center)
+                                    .cursor(Pointer)
+                                    .on_click(move |_| {
+                                        AppearanceService::apply_custom_profile(&cp_apply);
+                                    })
+                                    .child(
+                                        Text::new("Apply")
+                                            .size(typography::CAPTION)
+                                            .weight(Weight::SemiBold)
+                                            .color(tokens.text_primary)
+                                            .font(&tokens.font_sans),
+                                    ),
+                            ),
+                            Box::new(
+                                Rectangle::new()
+                                    .width(64.0)
+                                    .height(28.0)
+                                    .radius(radius::SM)
+                                    .fill(tokens.surface)
+                                    .border(1.0, tokens.border_specular)
+                                    .padding(pad_sym(8.0, 0.0))
+                                    .align_child(Align::Center, Align::Center)
+                                    .cursor(Pointer)
+                                    .on_click(move |_| {
+                                        AppearanceService::delete_custom_profile(&cp_del_id);
+                                    })
+                                    .child(
+                                        Text::new("Delete")
+                                            .size(typography::CAPTION)
+                                            .color(tokens.text_secondary)
+                                            .font(&tokens.font_sans),
+                                    ),
+                            ),
+                        ])
+                        .gap(6.0)
+                        .align(Align::Center),
+                    ),
+                ])
+                .justify(amane::SpaceBetween)
+                .align(Align::Center)
+                .width(Parent),
+            );
+        custom_rows.push(Box::new(row));
+    }
+
+    let custom_count = custom_rows.len();
+    let custom_card_h = 104.0
+        + if custom_count > 0 {
+            10.0 + (custom_count as f32 * 42.0) + (custom_count.saturating_sub(1) as f32 * 8.0)
+        } else {
+            0.0
+        };
+
+    let mut custom_children: Vec<Box<dyn Widget>> = vec![
+        Box::new(
+            Row::new(vec![
+                Box::new(
+                    Text::new("Custom Rice Profiles")
+                        .size(typography::BODY)
+                        .weight(Weight::SemiBold)
+                        .color(tokens.text_primary)
+                        .font(&tokens.font_sans),
+                ),
+                Box::new(
+                    Text::new("• Save & reload your current look")
+                        .size(typography::SECONDARY)
+                        .color(tokens.text_muted)
+                        .font(&tokens.font_sans),
+                ),
+            ])
+            .gap(8.0)
+            .align(Align::Center),
+        ),
+        Box::new(
+            Row::new(vec![
+                Box::new(
+                    Rectangle::new()
+                        .width(494.0)
+                        .height(32.0)
+                        .radius(radius::SM)
+                        .fill(tokens.surface_elevated)
+                        .border(1.0, tokens.border_specular)
+                        .padding(pad_sym(10.0, 0.0))
+                        .align_child(Align::Start, Align::Center)
+                        .child(
+                            TextInput::new("custom-profile-name-input")
+                                .width(Parent)
+                                .placeholder("New profile name (e.g. Late Night)")
+                                .size(typography::SECONDARY)
+                                .color(tokens.text_primary)
+                                .on_change(|v| {
+                                    SettingsService::write().profile_name_draft = v;
+                                })
+                                .on_submit(|v| {
+                                    AppearanceService::save_current_as_profile(&v);
+                                    TextInput::set_text("custom-profile-name-input", "");
+                                    SettingsService::write().profile_name_draft.clear();
+                                    amane::clear_focus();
+                                }),
+                        ),
+                ),
+                Box::new(
+                    Rectangle::new()
+                        .width(142.0)
+                        .height(32.0)
+                        .radius(radius::SM)
+                        .fill(tokens.accent)
+                        .padding(pad_sym(12.0, 0.0))
+                        .align_child(Align::Center, Align::Center)
+                        .cursor(Pointer)
+                        .on_click(|_| {
+                            let name = SettingsService::read().profile_name_draft.clone();
+                            AppearanceService::save_current_as_profile(&name);
+                            TextInput::set_text("custom-profile-name-input", "");
+                            SettingsService::write().profile_name_draft.clear();
+                            amane::clear_focus();
+                        })
+                        .child(
+                            Text::new("Save Profile")
+                                .size(typography::SECONDARY)
+                                .weight(Weight::SemiBold)
+                                .color(tokens.text_on_accent)
+                                .font(&tokens.font_sans),
+                        ),
+                ),
+            ])
+            .gap(10.0)
+            .align(Align::Center)
+            .width(Parent),
+        ),
+    ];
+    if !custom_rows.is_empty() {
+        custom_children.push(Box::new(Column::new(custom_rows).gap(8.0).width(Parent)));
+    }
+
+    let custom_profiles_card = Rectangle::new()
+        .width(Parent)
+        .height(custom_card_h)
+        .radius(radius::IOS_WIDGET_SM)
+        .fill(tokens.surface)
+        .border(1.0, tokens.border_specular)
+        .shadow(clay_card_shadow())
+        .padding(pad_all(14.0))
+        .child(Column::new(custom_children).gap(10.0).width(Parent));
+    rows.push(Box::new(custom_profiles_card));
+
     // 2. Accent Color Customization
     let accents = &[
         ("#FF007F", "Magenta"),
@@ -1002,7 +1559,8 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(8.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_accent(hex);
             })
@@ -1037,9 +1595,10 @@ fn render_appearance_tab(
         swatch_buttons.push(Box::new(swatch));
     }
 
+    let (accent_grid, accent_grid_h) = adaptive_grid(swatch_buttons, 6, 34.0, 8.0);
     let accent_card = Rectangle::new()
         .width(Parent)
-        .height(88.0)
+        .height(56.0 + accent_grid_h)
         .radius(radius::IOS_WIDGET_SM)
         .fill(tokens.surface)
         .border(1.0, tokens.border_specular)
@@ -1066,11 +1625,253 @@ fn render_appearance_tab(
                     .gap(8.0)
                     .align(Align::Center),
                 ),
-                Box::new(Row::new(swatch_buttons).gap(8.0)),
+                accent_grid,
             ])
             .gap(10.0),
         );
     rows.push(Box::new(accent_card));
+
+    // 2b. Custom Colorscheme Builder
+    let (c_bg, c_surface, c_accent, c_text, c_err) = {
+        let s = SettingsService::read();
+        (
+            s.custom_bg.clone(),
+            s.custom_surface.clone(),
+            s.custom_accent.clone(),
+            s.custom_text.clone(),
+            s.custom_scheme_error.clone(),
+        )
+    };
+    let field_w = (usable_width - 28.0 - 10.0) / 2.0; // 318px each
+    type CustomColorField = (&'static str, &'static str, &'static str, Color, fn(String));
+    let custom_fields: &[CustomColorField] = &[
+        (
+            "custom-bg-input",
+            "Background",
+            "#080B0B",
+            if is_valid_hex_color(&c_bg) {
+                Color::from(c_bg.as_str())
+            } else {
+                tokens.bg
+            },
+            |t| SettingsService::write().custom_bg = t,
+        ),
+        (
+            "custom-surface-input",
+            "Surface",
+            "#0E1413",
+            if is_valid_hex_color(&c_surface) {
+                Color::from(c_surface.as_str())
+            } else {
+                tokens.surface
+            },
+            |t| SettingsService::write().custom_surface = t,
+        ),
+        (
+            "custom-accent-input",
+            "Accent",
+            "#2DD4BF",
+            if is_valid_hex_color(&c_accent) {
+                Color::from(c_accent.as_str())
+            } else {
+                tokens.accent
+            },
+            |t| SettingsService::write().custom_accent = t,
+        ),
+        (
+            "custom-text-input",
+            "Text Primary",
+            "#ECFDF5",
+            if is_valid_hex_color(&c_text) {
+                Color::from(c_text.as_str())
+            } else {
+                tokens.text_primary
+            },
+            |t| SettingsService::write().custom_text = t,
+        ),
+    ];
+
+    let mut field_widgets: Vec<Box<dyn Widget>> = Vec::new();
+    for &(input_id, label, val, preview_col, on_edit) in custom_fields {
+        let box_w = Rectangle::new()
+            .width(field_w)
+            .height(34.0)
+            .radius(radius::SM)
+            .fill(tokens.surface_elevated)
+            .border(1.0, tokens.border_specular)
+            .padding(pad_sym(10.0, 0.0))
+            .align_child(Align::Start, Align::Center)
+            .child(
+                Row::new(vec![
+                    Box::new(
+                        Rectangle::new()
+                            .width(14.0)
+                            .height(14.0)
+                            .radius(radius::XS)
+                            .fill(preview_col)
+                            .border(1.0, tokens.border_specular),
+                    ),
+                    Box::new(
+                        Text::new(label)
+                            .size(typography::CAPTION)
+                            .color(tokens.text_muted)
+                            .font(&tokens.font_sans),
+                    ),
+                    Box::new(
+                        TextInput::new(input_id)
+                            .size(typography::SECONDARY)
+                            .color(tokens.text_primary)
+                            .placeholder(val)
+                            .on_change(move |text| {
+                                on_edit(text);
+                                amane::request_frame();
+                            }),
+                    ),
+                ])
+                .gap(8.0)
+                .align(Align::Center)
+                .width(Parent),
+            );
+        field_widgets.push(Box::new(box_w));
+    }
+    let (custom_grid, custom_grid_h) = adaptive_grid(field_widgets, 2, 34.0, 10.0);
+
+    let mut custom_col_items: Vec<Box<dyn Widget>> = vec![
+        Box::new(
+            Row::new(vec![
+                Box::new(
+                    Column::new(vec![
+                        Box::new(
+                            Text::new("Custom Colorscheme")
+                                .size(typography::BODY)
+                                .weight(Weight::SemiBold)
+                                .color(tokens.text_primary)
+                                .font(&tokens.font_sans),
+                        ),
+                        Box::new(
+                            Text::new("Enter #RRGGBB hex values and apply live to shell.toml")
+                                .size(typography::SECONDARY)
+                                .color(tokens.text_muted)
+                                .font(&tokens.font_sans),
+                        ),
+                    ])
+                    .gap(2.0),
+                ),
+                Box::new(
+                    Row::new(vec![
+                        Box::new(
+                            Rectangle::new()
+                                .width(86.0)
+                                .height(30.0)
+                                .radius(radius::SM)
+                                .fill(tokens.surface_elevated)
+                                .border(1.0, tokens.border_specular)
+                                .padding(pad_sym(8.0, 0.0))
+                                .align_child(Align::Center, Align::Center)
+                                .cursor(Pointer)
+                                .on_click(|_| {
+                                    let pal = ConfigService::read().manifest.palette.clone();
+                                    {
+                                        let mut s = SettingsService::write();
+                                        s.custom_bg = pal.background.clone();
+                                        s.custom_surface = pal.surface.clone();
+                                        s.custom_accent = pal.accent.clone();
+                                        s.custom_text = pal.foreground.clone();
+                                        s.custom_scheme_error = None;
+                                    }
+                                    TextInput::set_text("custom-bg-input", &pal.background);
+                                    TextInput::set_text("custom-surface-input", &pal.surface);
+                                    TextInput::set_text("custom-accent-input", &pal.accent);
+                                    TextInput::set_text("custom-text-input", &pal.foreground);
+                                    amane::request_frame();
+                                })
+                                .child(
+                                    Text::new("Sync Active")
+                                        .size(typography::BADGE)
+                                        .weight(Weight::Medium)
+                                        .color(tokens.text_primary)
+                                        .font(&tokens.font_sans),
+                                ),
+                        ),
+                        Box::new(
+                            Rectangle::new()
+                                .width(98.0)
+                                .height(30.0)
+                                .radius(radius::SM)
+                                .fill(tokens.accent)
+                                .padding(pad_sym(10.0, 0.0))
+                                .align_child(Align::Center, Align::Center)
+                                .cursor(Pointer)
+                                .on_click(|_| {
+                                    let (bg, surf, acc, txt) = {
+                                        let s = SettingsService::read();
+                                        (
+                                            s.custom_bg.trim().to_string(),
+                                            s.custom_surface.trim().to_string(),
+                                            s.custom_accent.trim().to_string(),
+                                            s.custom_text.trim().to_string(),
+                                        )
+                                    };
+                                    if !is_valid_hex_color(&bg)
+                                        || !is_valid_hex_color(&surf)
+                                        || !is_valid_hex_color(&acc)
+                                        || !is_valid_hex_color(&txt)
+                                    {
+                                        SettingsService::write().custom_scheme_error = Some(
+                                            "Invalid hex color (expected #RRGGBB).".to_string(),
+                                        );
+                                        amane::request_frame();
+                                        return;
+                                    }
+                                    SettingsService::write().custom_scheme_error = None;
+                                    let _ = ConfigService::update_and_save(|m| {
+                                        m.palette.background = bg.clone();
+                                        m.palette.surface = surf.clone();
+                                        m.palette.accent = acc.clone();
+                                        m.palette.foreground = txt.clone();
+                                    });
+                                    amane::clear_focus();
+                                })
+                                .child(
+                                    Text::new("Apply Custom")
+                                        .size(typography::BADGE)
+                                        .weight(Weight::SemiBold)
+                                        .color(tokens.text_on_accent)
+                                        .font(&tokens.font_sans),
+                                ),
+                        ),
+                    ])
+                    .gap(8.0)
+                    .align(Align::Center),
+                ),
+            ])
+            .justify(amane::SpaceBetween)
+            .align(Align::Center)
+            .width(Parent),
+        ),
+        custom_grid,
+    ];
+    let mut custom_card_h = 74.0 + custom_grid_h;
+    if let Some(err) = c_err {
+        custom_card_h += 22.0;
+        custom_col_items.push(Box::new(
+            Text::new(err)
+                .size(typography::CAPTION)
+                .color(tokens.danger)
+                .font(&tokens.font_sans),
+        ));
+    }
+
+    let custom_scheme_card = Rectangle::new()
+        .width(Parent)
+        .height(custom_card_h)
+        .radius(radius::IOS_WIDGET_SM)
+        .fill(tokens.surface)
+        .border(1.0, tokens.border_specular)
+        .shadow(clay_card_shadow())
+        .padding(pad_all(14.0))
+        .child(Column::new(custom_col_items).gap(10.0).width(Parent));
+    rows.push(Box::new(custom_scheme_card));
 
     // 3. Wallpaper Browser (awww)
     let app_svc = AppearanceService::read();
@@ -1088,14 +1889,15 @@ fn render_appearance_tab(
     drop(app_svc);
 
     let wp_card_w = (usable_width - 28.0 - 16.0) / 3.0; // 3 columns spaced by 8px
-    let mut wp_items: Vec<Box<dyn Widget>> = Vec::new();
-    for wp in wallpapers.iter().take(6) {
+    let wp_count = wallpapers.len();
+    let mut wp_items: Vec<Box<dyn Widget>> = Vec::with_capacity(wp_count);
+    for wp in &wallpapers {
         let is_cur = current_wp.as_ref() == Some(wp);
-        let wp_name = wp
+        let raw_name = wp
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("wallpaper")
-            .to_string();
+            .unwrap_or("wallpaper");
+        let wp_name = format_wallpaper_label(raw_name);
         let wp_path = wp.clone();
 
         let btn = Rectangle::new()
@@ -1109,7 +1911,8 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 6.0))
+            .padding(pad_sym(10.0, 0.0))
+            .align_child(Align::Start, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_wallpaper(&wp_path);
             })
@@ -1150,15 +1953,16 @@ fn render_appearance_tab(
 
     if !wp_items.is_empty() {
         let mut wp_rows: Vec<Box<dyn Widget>> = Vec::new();
-        if wp_items.len() > 3 {
-            let row2: Vec<Box<dyn Widget>> = wp_items.split_off(3);
-            wp_rows.push(Box::new(Row::new(wp_items).gap(8.0)));
-            wp_rows.push(Box::new(Row::new(row2).gap(8.0)));
-        } else {
-            wp_rows.push(Box::new(Row::new(wp_items).gap(8.0)));
+        let mut wp_iter = wp_items.into_iter();
+        loop {
+            let chunk: Vec<Box<dyn Widget>> = wp_iter.by_ref().take(3).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            wp_rows.push(Box::new(Row::new(chunk).gap(8.0)));
         }
 
-        let wp_card_h = if wp_rows.len() > 1 { 138.0 } else { 94.0 };
+        let wp_card_h = wallpaper_card_height(wp_count);
         let wp_card = Rectangle::new()
             .width(Parent)
             .height(wp_card_h)
@@ -1179,7 +1983,7 @@ fn render_appearance_tab(
                                     .font(&tokens.font_sans),
                             ),
                             Box::new(
-                                Text::new("• ~/Pictures/Wallpapers")
+                                Text::new(format!("• ~/Pictures/Wallpapers ({wp_count})"))
                                     .size(typography::SECONDARY)
                                     .color(tokens.text_muted)
                                     .font(&tokens.font_sans),
@@ -1196,9 +2000,9 @@ fn render_appearance_tab(
     }
 
     // 4. GTK & Icon Theme Selectors
-    let theme_btn_w = (usable_width - 28.0 - 18.0) / 4.0; // ~157px each
+    let theme_btn_w = (usable_width - 28.0 - 24.0) / 4.0; // 4 columns spaced by 8px = 155.5px
     let mut gtk_buttons: Vec<Box<dyn Widget>> = Vec::new();
-    for g in gtk_themes.iter().take(4) {
+    for g in &gtk_themes {
         let is_cur = cur_gtk == *g;
         let g_clone = g.clone();
         let btn = Rectangle::new()
@@ -1212,12 +2016,13 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_gtk_theme(&g_clone);
             })
             .child(
-                Text::new(g)
+                Text::new(truncate_ellipsis(g, 19))
                     .size(typography::SECONDARY)
                     .weight(if is_cur {
                         Weight::SemiBold
@@ -1235,7 +2040,7 @@ fn render_appearance_tab(
     }
 
     let mut icon_buttons: Vec<Box<dyn Widget>> = Vec::new();
-    for ic in icon_themes.iter().take(4) {
+    for ic in &icon_themes {
         let is_cur = cur_icon == *ic;
         let ic_clone = ic.clone();
         let btn = Rectangle::new()
@@ -1249,12 +2054,13 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_icon_theme(&ic_clone);
             })
             .child(
-                Text::new(ic)
+                Text::new(truncate_ellipsis(ic, 19))
                     .size(typography::SECONDARY)
                     .weight(if is_cur {
                         Weight::SemiBold
@@ -1271,9 +2077,11 @@ fn render_appearance_tab(
         icon_buttons.push(Box::new(btn));
     }
 
+    let (gtk_grid, gtk_grid_h) = adaptive_grid(gtk_buttons, 4, 32.0, spacing::GAP_SM);
+    let (icon_grid, icon_grid_h) = adaptive_grid(icon_buttons, 4, 32.0, spacing::GAP_SM);
     let gtk_card = Rectangle::new()
         .width(Parent)
-        .height(148.0)
+        .height(98.0 + gtk_grid_h + icon_grid_h)
         .radius(radius::IOS_WIDGET_SM)
         .fill(tokens.surface)
         .border(1.0, tokens.border_specular)
@@ -1296,7 +2104,7 @@ fn render_appearance_tab(
                                 .color(tokens.text_muted)
                                 .font(&tokens.font_sans),
                         ),
-                        Box::new(Row::new(gtk_buttons).gap(6.0)),
+                        gtk_grid,
                     ])
                     .gap(4.0),
                 ),
@@ -1308,7 +2116,7 @@ fn render_appearance_tab(
                                 .color(tokens.text_muted)
                                 .font(&tokens.font_sans),
                         ),
-                        Box::new(Row::new(icon_buttons).gap(6.0)),
+                        icon_grid,
                     ])
                     .gap(4.0),
                 ),
@@ -1318,7 +2126,7 @@ fn render_appearance_tab(
     rows.push(Box::new(gtk_card));
 
     // 5. Cursor Theme & Size Controls
-    let cursor_btn_w = (usable_width - 28.0 - 24.0 - 190.0) / 3.0; // Left side fills remaining width
+    let cursor_btn_w = (usable_width - 28.0 - 16.0 - 186.0 - 12.0) / 3.0; // Flush with 3x58px + 2x6px size buttons
     let mut cursor_buttons: Vec<Box<dyn Widget>> = Vec::new();
     for cur in cursor_themes.iter().take(3) {
         let is_cur = cur_cursor == *cur;
@@ -1334,12 +2142,13 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_cursor_theme(&c_clone);
             })
             .child(
-                Text::new(cur)
+                Text::new(truncate_ellipsis(cur, 18))
                     .size(typography::CAPTION)
                     .weight(if is_cur {
                         Weight::SemiBold
@@ -1371,7 +2180,8 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(8.0, 4.0))
+            .padding(pad_sym(6.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_cursor_size(sz);
             })
@@ -1437,22 +2247,25 @@ fn render_appearance_tab(
                             .gap(4.0),
                         ),
                     ])
-                    .gap(20.0),
+                    .justify(amane::SpaceBetween)
+                    .width(Parent),
                 ),
             ])
-            .gap(8.0),
+            .gap(8.0)
+            .width(Parent),
         );
     rows.push(Box::new(cursor_card));
 
     // 6. Font Size & Family Controls
     let font_sizes = &[10.0, 11.5, 13.0, 14.5];
     let cur_size = manifest.theme.font_size;
+    let font_btn_w = (usable_width - 28.0 - 24.0) / 4.0;
     let mut size_buttons: Vec<Box<dyn Widget>> = Vec::new();
 
     for &sz in font_sizes {
         let is_cur = (cur_size - sz).abs() < 0.1;
         let btn = Rectangle::new()
-            .width(76.0)
+            .width(font_btn_w)
             .height(30.0)
             .radius(CLAY_TILE_RADIUS)
             .fill(if is_cur {
@@ -1462,7 +2275,8 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = ConfigService::update_and_save(|m| {
                     m.theme.font_size = sz;
@@ -1486,7 +2300,6 @@ fn render_appearance_tab(
         size_buttons.push(Box::new(btn));
     }
 
-    let font_btn_w = (usable_width - 28.0 - 18.0) / 4.0;
     let mut font_pills: Vec<Box<dyn Widget>> = Vec::new();
     for f in font_families.iter().take(4) {
         let is_cur = cur_font.starts_with(f) || manifest.theme.font_family.starts_with(f);
@@ -1502,12 +2315,13 @@ fn render_appearance_tab(
             })
             .border(1.0, clay_border_color(tokens, is_cur))
             .cursor(Pointer)
-            .padding(pad_sym(8.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 AppearanceService::apply_font(&f_clone);
             })
             .child(
-                Text::new(f)
+                Text::new(truncate_ellipsis(f, 19))
                     .size(typography::CAPTION)
                     .weight(if is_cur {
                         Weight::SemiBold
@@ -1598,8 +2412,8 @@ fn render_shell_bar_tab(
                     Row::new(vec![
                         Box::new(
                             Rectangle::new()
-                                .width(180.0)
-                                .height(30.0)
+                                .width(210.0)
+                                .height(32.0)
                                 .radius(radius::SM)
                                 .fill(if is_bottom {
                                     tokens.accent
@@ -1615,7 +2429,8 @@ fn render_shell_bar_tab(
                                     },
                                 )
                                 .cursor(Pointer)
-                                .padding(pad_sym(14.0, 4.0))
+                                .padding(pad_sym(12.0, 0.0))
+                                .align_child(Align::Center, Align::Center)
                                 .on_click(|_| {
                                     let _ = ConfigService::update_and_save(|m| {
                                         m.bar.position = "bottom".to_string();
@@ -1639,8 +2454,8 @@ fn render_shell_bar_tab(
                         ),
                         Box::new(
                             Rectangle::new()
-                                .width(180.0)
-                                .height(30.0)
+                                .width(210.0)
+                                .height(32.0)
                                 .radius(radius::SM)
                                 .fill(if !is_bottom {
                                     tokens.accent
@@ -1656,7 +2471,8 @@ fn render_shell_bar_tab(
                                     },
                                 )
                                 .cursor(Pointer)
-                                .padding(pad_sym(14.0, 4.0))
+                                .padding(pad_sym(12.0, 0.0))
+                                .align_child(Align::Center, Align::Center)
                                 .on_click(|_| {
                                     let _ = ConfigService::update_and_save(|m| {
                                         m.bar.position = "top".to_string();
@@ -1694,8 +2510,8 @@ fn render_shell_bar_tab(
     for &h in heights {
         let is_cur = (cur_h - h).abs() < 0.5;
         let btn = Rectangle::new()
-            .width(80.0)
-            .height(28.0)
+            .width(155.5)
+            .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
                 tokens.accent
@@ -1711,7 +2527,8 @@ fn render_shell_bar_tab(
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(12.0, 4.0))
+            .padding(pad_sym(10.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = ConfigService::update_and_save(|m| {
                     m.bar.height = h;
@@ -1809,8 +2626,8 @@ fn render_shell_bar_tab(
     for &t in terms {
         let is_cur = cur_term == t;
         let btn = Rectangle::new()
-            .width(96.0)
-            .height(28.0)
+            .width(120.0)
+            .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
                 tokens.accent
@@ -1826,7 +2643,8 @@ fn render_shell_bar_tab(
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(14.0, 4.0))
+            .padding(pad_sym(12.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = ConfigService::update_and_save(|m| {
                     m.terminal.default = t.to_string();
@@ -1886,7 +2704,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     let mut rows: Vec<Box<dyn Widget>> = Vec::new();
 
     // 1. Safe Mode Warning Banner (if countdown active)
-    let safe_mode = DisplayTopologyService::read().safe_mode.clone();
+    let safe_mode = DisplayTopologyService::read().pending_safe_mode().cloned();
     if let Some(safe) = safe_mode {
         let warning_card = Rectangle::new()
             .width(Parent)
@@ -1925,12 +2743,13 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         Row::new(vec![
                             Box::new(
                                 Rectangle::new()
-                                    .width(100.0)
+                                    .width(92.0)
                                     .height(34.0)
                                     .radius(radius::SM)
                                     .fill(tokens.accent)
                                     .cursor(Pointer)
-                                    .padding(pad_sym(16.0, 6.0))
+                                    .padding(pad_sym(12.0, 0.0))
+                                    .align_child(Align::Center, Align::Center)
                                     .on_click(|_| {
                                         DisplayTopologyService::confirm_safe_mode();
                                     })
@@ -1938,19 +2757,20 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                                         Text::new("Keep")
                                             .size(typography::SECONDARY)
                                             .weight(Weight::SemiBold)
-                                            .color(tokens.surface)
+                                            .color(tokens.text_on_accent)
                                             .font(&tokens.font_sans),
                                     ),
                             ),
                             Box::new(
                                 Rectangle::new()
-                                    .width(90.0)
+                                    .width(92.0)
                                     .height(34.0)
                                     .radius(radius::SM)
                                     .fill(tokens.surface)
                                     .border(1.0, tokens.border_specular)
                                     .cursor(Pointer)
-                                    .padding(pad_sym(16.0, 6.0))
+                                    .padding(pad_sym(12.0, 0.0))
+                                    .align_child(Align::Center, Align::Center)
                                     .on_click(|_| {
                                         DisplayTopologyService::revert_safe_mode();
                                     })
@@ -1967,7 +2787,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         .align(Align::Center),
                     ),
                 ])
-                .gap(12.0)
+                .justify(amane::SpaceBetween)
                 .align(Align::Center)
                 .width(Parent),
             );
@@ -2077,6 +2897,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
             .fill(tokens.surface)
             .border(1.0, tokens.border_specular)
             .padding(pad_all(20.0))
+            .align_child(Align::Start, Align::Center)
             .child(
                 Text::new("No active displays detected via Niri IPC")
                     .size(typography::BODY)
@@ -2091,7 +2912,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     // 3. Selected Display Settings (Resolution, Refresh, Scaling, VRR)
     let cur_out = outputs.iter().find(|o| o.name == selected_name).cloned();
     if let Some(cur) = cur_out {
-        // Mode & Refresh Rate selection
+        // Mode & Refresh Rate selection (3-column grid so buttons never overflow card bounds)
         let mut mode_pills: Vec<Box<dyn Widget>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for m in &cur.modes {
@@ -2104,7 +2925,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 let mhz = m.refresh_hz;
 
                 let pill = Rectangle::new()
-                    .width(135.0)
+                    .width(210.0)
                     .height(34.0)
                     .radius(radius::SM)
                     .fill(if is_cur {
@@ -2121,12 +2942,13 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         },
                     )
                     .cursor(Pointer)
-                    .padding(pad_sym(10.0, 6.0))
+                    .padding(pad_sym(8.0, 0.0))
+                    .align_child(Align::Center, Align::Center)
                     .on_click(move |_| {
                         DisplayTopologyService::apply_mode(&sel_out, mw, mh, Some(mhz));
                     })
                     .child(
-                        Text::new(format!("{}×{} {:.0}Hz", m.width, m.height, m.refresh_hz))
+                        Text::new(format!("{}×{} @ {:.0}Hz", m.width, m.height, m.refresh_hz))
                             .size(typography::CAPTION)
                             .weight(if is_cur {
                                 Weight::SemiBold
@@ -2144,9 +2966,22 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
             }
         }
 
+        let mut mode_rows: Vec<Box<dyn Widget>> = Vec::new();
+        let mut mode_iter = mode_pills.into_iter();
+        loop {
+            let chunk: Vec<Box<dyn Widget>> = mode_iter.by_ref().take(3).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            mode_rows.push(Box::new(Row::new(chunk).gap(8.0)));
+        }
+        let mode_row_count = mode_rows.len().max(1);
+        let mode_card_h =
+            74.0 + (mode_row_count as f32 * 34.0) + (mode_row_count.saturating_sub(1) as f32 * 8.0);
+
         let mode_card = Rectangle::new()
             .width(Parent)
-            .height(115.0)
+            .height(mode_card_h)
             .radius(radius::MD)
             .fill(tokens.surface)
             .border(1.0, tokens.border_specular)
@@ -2166,7 +3001,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                             .color(tokens.text_muted)
                             .font(&tokens.font_sans),
                     ),
-                    Box::new(Row::new(mode_pills).gap(8.0)),
+                    Box::new(Column::new(mode_rows).gap(8.0)),
                 ])
                 .gap(8.0),
             );
@@ -2179,8 +3014,8 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
             let is_cur = (cur.scale - s).abs() < 0.05;
             let sel_out = cur.name.clone();
             let btn = Rectangle::new()
-                .width(80.0)
-                .height(34.0)
+                .width(122.8)
+                .height(32.0)
                 .radius(radius::SM)
                 .fill(if is_cur {
                     tokens.surface_active
@@ -2196,7 +3031,8 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                     },
                 )
                 .cursor(Pointer)
-                .padding(pad_sym(14.0, 6.0))
+                .padding(pad_sym(8.0, 0.0))
+                .align_child(Align::Center, Align::Center)
                 .on_click(move |_| {
                     DisplayTopologyService::apply_scale(&sel_out, s);
                 })
@@ -2218,9 +3054,10 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
             scale_buttons.push(Box::new(btn));
         }
 
+        let (scale_grid, scale_grid_h) = adaptive_grid(scale_buttons, 5, 32.0, 8.0);
         let scale_card = Rectangle::new()
             .width(Parent)
-            .height(95.0)
+            .height(74.0 + scale_grid_h)
             .radius(radius::MD)
             .fill(tokens.surface)
             .border(1.0, tokens.border_specular)
@@ -2240,7 +3077,7 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                             .color(tokens.text_muted)
                             .font(&tokens.font_sans),
                     ),
-                    Box::new(Row::new(scale_buttons).gap(8.0)),
+                    scale_grid,
                 ])
                 .gap(8.0),
             );
@@ -2285,11 +3122,138 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         DisplayTopologyService::apply_vrr(&sel_out, !vrr_on);
                     })),
                 ])
-                .gap(12.0)
+                .justify(amane::SpaceBetween)
                 .align(Align::Center)
                 .width(Parent),
             );
         rows.push(Box::new(vrr_card));
+
+        // Display Rotation / Transform
+        let transforms: &[(&str, &str)] = &[
+            ("Normal", "0°"),
+            ("90", "90°"),
+            ("180", "180°"),
+            ("270", "270°"),
+        ];
+        let mut rot_buttons: Vec<Box<dyn Widget>> = Vec::new();
+        for &(val, lbl) in transforms {
+            let is_cur = cur.transform
+                == format!(
+                    "{:?}",
+                    crate::services::display::parse_transform(val)
+                        .unwrap_or(niri_ipc::Transform::Normal)
+                );
+            let sel_out = cur.name.clone();
+            let val_owned = val.to_string();
+            let btn = Rectangle::new()
+                .width(155.5)
+                .height(32.0)
+                .radius(radius::SM)
+                .fill(if is_cur {
+                    tokens.surface_active
+                } else {
+                    tokens.surface_elevated
+                })
+                .border(
+                    1.0,
+                    if is_cur {
+                        tokens.accent
+                    } else {
+                        tokens.border_specular
+                    },
+                )
+                .cursor(Pointer)
+                .padding(pad_sym(8.0, 0.0))
+                .align_child(Align::Center, Align::Center)
+                .on_click(move |_| {
+                    DisplayTopologyService::apply_transform(&sel_out, &val_owned);
+                })
+                .child(
+                    Text::new(lbl)
+                        .size(typography::SECONDARY)
+                        .weight(if is_cur {
+                            Weight::SemiBold
+                        } else {
+                            Weight::Regular
+                        })
+                        .color(if is_cur {
+                            tokens.accent
+                        } else {
+                            tokens.text_primary
+                        })
+                        .font(&tokens.font_sans),
+                );
+            rot_buttons.push(Box::new(btn));
+        }
+        let (rot_grid, rot_grid_h) = adaptive_grid(rot_buttons, 4, 32.0, 8.0);
+
+        // Position Nudge buttons
+        let nudge_dirs: &[(&str, i32, i32)] =
+            &[("←", -80, 0), ("↑", 0, -80), ("↓", 0, 80), ("→", 80, 0)];
+        let mut nudge_buttons: Vec<Box<dyn Widget>> = Vec::new();
+        for &(arrow, dx, dy) in nudge_dirs {
+            let sel_out = cur.name.clone();
+            let cx = cur.pos_x;
+            let cy = cur.pos_y;
+            let btn = Rectangle::new()
+                .width(80.0)
+                .height(32.0)
+                .radius(radius::SM)
+                .fill(tokens.surface_elevated)
+                .border(1.0, tokens.border_specular)
+                .cursor(Pointer)
+                .align_child(Align::Center, Align::Center)
+                .on_click(move |_| {
+                    DisplayTopologyService::apply_position(&sel_out, cx + dx, cy + dy);
+                })
+                .child(
+                    Text::new(arrow)
+                        .size(typography::BODY)
+                        .weight(Weight::SemiBold)
+                        .color(tokens.text_primary)
+                        .font(&tokens.font_sans),
+                );
+            nudge_buttons.push(Box::new(btn));
+        }
+
+        let rot_card = Rectangle::new()
+            .width(Parent)
+            .height(130.0 + rot_grid_h)
+            .radius(radius::MD)
+            .fill(tokens.surface)
+            .border(1.0, tokens.border_specular)
+            .padding(pad_all(14.0))
+            .child(
+                Column::new(vec![
+                    Box::new(
+                        Text::new("Display Rotation & Position")
+                            .size(typography::BODY)
+                            .weight(Weight::SemiBold)
+                            .color(tokens.text_primary)
+                            .font(&tokens.font_sans),
+                    ),
+                    Box::new(
+                        Text::new(format!(
+                            "Current: {} — Position: ({}, {})",
+                            cur.transform, cur.pos_x, cur.pos_y
+                        ))
+                        .size(typography::SECONDARY)
+                        .color(tokens.text_muted)
+                        .font(&tokens.font_sans),
+                    ),
+                    rot_grid,
+                    Box::new(
+                        Text::new("Position Nudge (±80px)")
+                            .size(typography::CAPTION)
+                            .weight(Weight::Medium)
+                            .color(tokens.text_secondary)
+                            .font(&tokens.font_sans),
+                    ),
+                    Box::new(Row::new(nudge_buttons).gap(8.0)),
+                ])
+                .gap(8.0),
+            );
+        rows.push(Box::new(rot_card));
     }
 
     // 4. Night Light Controls (wlsunset)
@@ -2299,17 +3263,19 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     let nl_mode = manifest.night_light.mode;
 
     let temps: &[(u32, &str)] = &[
+        (2500, "2500K Deep"),
         (3500, "3500K Candle"),
         (4000, "4000K Warm"),
         (4500, "4500K Soft"),
         (5500, "5500K Neutral"),
+        (6500, "6500K Daylight"),
     ];
 
     let mut temp_buttons: Vec<Box<dyn Widget>> = Vec::new();
     for &(t, lbl) in temps {
         let is_cur = nl_temp == t;
         let btn = Rectangle::new()
-            .width(115.0)
+            .width(155.5)
             .height(34.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2326,7 +3292,8 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 6.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 NightLightService::set_temperature(t);
             })
@@ -2347,64 +3314,223 @@ fn render_display_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
             );
         temp_buttons.push(Box::new(btn));
     }
+    let (temp_grid, temp_grid_h) = adaptive_grid(temp_buttons, 3, 34.0, 8.0);
+
+    // Mode toggle: Manual vs Schedule
+    let is_schedule = nl_mode == crate::config::NightLightMode::Schedule;
+    let mut mode_buttons: Vec<Box<dyn Widget>> = Vec::new();
+    for &(mode_val, mode_lbl) in &[
+        (crate::config::NightLightMode::Manual, "Manual"),
+        (crate::config::NightLightMode::Schedule, "Schedule"),
+    ] {
+        let is_cur = nl_mode == mode_val;
+        let btn = Rectangle::new()
+            .width(155.5)
+            .height(30.0)
+            .radius(radius::SM)
+            .fill(if is_cur {
+                tokens.surface_active
+            } else {
+                tokens.surface_elevated
+            })
+            .border(
+                1.0,
+                if is_cur {
+                    tokens.accent
+                } else {
+                    tokens.border_specular
+                },
+            )
+            .cursor(Pointer)
+            .align_child(Align::Center, Align::Center)
+            .on_click(move |_| {
+                let _ = ConfigService::update_and_save(|m| {
+                    m.night_light.mode = mode_val;
+                });
+                if mode_val == crate::config::NightLightMode::Schedule {
+                    let svc = SettingsService::read();
+                    let sr = svc.sunrise_draft.clone();
+                    let ss = svc.sunset_draft.clone();
+                    drop(svc);
+                    TextInput::set_text("nl-sunrise-input", &sr);
+                    TextInput::set_text("nl-sunset-input", &ss);
+                }
+                NightLightService::sync_with_manifest();
+                amane::request_frame();
+            })
+            .child(
+                Text::new(mode_lbl)
+                    .size(typography::SECONDARY)
+                    .weight(if is_cur {
+                        Weight::SemiBold
+                    } else {
+                        Weight::Regular
+                    })
+                    .color(if is_cur {
+                        tokens.accent
+                    } else {
+                        tokens.text_primary
+                    })
+                    .font(&tokens.font_sans),
+            );
+        mode_buttons.push(Box::new(btn));
+    }
+
+    // Build schedule row (sunrise/sunset inputs + apply button) — only shown in schedule mode
+    let mut nl_col_children: Vec<Box<dyn Widget>> = vec![
+        Box::new(
+            Row::new(vec![
+                Box::new(
+                    Column::new(vec![
+                        Box::new(
+                            Text::new("Night Light (wlsunset)")
+                                .size(typography::BODY)
+                                .weight(Weight::SemiBold)
+                                .color(tokens.text_primary)
+                                .font(&tokens.font_sans),
+                        ),
+                        Box::new(
+                            Text::new(format!(
+                                "Filters blue light to reduce eye strain — Mode: {}",
+                                match nl_mode {
+                                    crate::config::NightLightMode::Schedule => "Schedule",
+                                    crate::config::NightLightMode::Location => "Automatic (Sunset)",
+                                    crate::config::NightLightMode::Manual => "Manual",
+                                }
+                            ))
+                            .size(typography::SECONDARY)
+                            .color(tokens.text_muted)
+                            .font(&tokens.font_sans),
+                        ),
+                    ])
+                    .gap(4.0)
+                    .width(550.0),
+                ),
+                Box::new(components::pill_switch(nl_enabled, tokens, || {
+                    NightLightService::toggle();
+                })),
+            ])
+            .justify(amane::SpaceBetween)
+            .align(Align::Center)
+            .width(Parent),
+        ),
+        Box::new(
+            Text::new("Target Color Temperature")
+                .size(typography::CAPTION)
+                .weight(Weight::Medium)
+                .color(tokens.text_secondary)
+                .font(&tokens.font_sans),
+        ),
+        temp_grid,
+        Box::new(
+            Text::new("Schedule Mode")
+                .size(typography::CAPTION)
+                .weight(Weight::Medium)
+                .color(tokens.text_secondary)
+                .font(&tokens.font_sans),
+        ),
+        Box::new(Row::new(mode_buttons).gap(8.0)),
+    ];
+
+    let mut nl_card_h = 74.0 + temp_grid_h + 30.0 + 46.0 + 32.0;
+
+    if is_schedule {
+        let schedule_row = Row::new(vec![
+            Box::new(
+                Column::new(vec![
+                    Box::new(
+                        Text::new("Sunrise")
+                            .size(typography::CAPTION)
+                            .color(tokens.text_secondary)
+                            .font(&tokens.font_sans),
+                    ),
+                    Box::new(
+                        TextInput::new("nl-sunrise-input")
+                            .placeholder("06:30")
+                            .width(Parent)
+                            .size(typography::SECONDARY)
+                            .color(tokens.text_primary)
+                            .on_change(|val| {
+                                SettingsService::write().sunrise_draft = val;
+                            }),
+                    ),
+                ])
+                .gap(4.0)
+                .width(120.0),
+            ),
+            Box::new(
+                Column::new(vec![
+                    Box::new(
+                        Text::new("Sunset")
+                            .size(typography::CAPTION)
+                            .color(tokens.text_secondary)
+                            .font(&tokens.font_sans),
+                    ),
+                    Box::new(
+                        TextInput::new("nl-sunset-input")
+                            .placeholder("18:30")
+                            .width(Parent)
+                            .size(typography::SECONDARY)
+                            .color(tokens.text_primary)
+                            .on_change(|val| {
+                                SettingsService::write().sunset_draft = val;
+                            }),
+                    ),
+                ])
+                .gap(4.0)
+                .width(120.0),
+            ),
+            Box::new(
+                Rectangle::new()
+                    .width(110.0)
+                    .height(32.0)
+                    .radius(radius::SM)
+                    .fill(tokens.accent)
+                    .cursor(Pointer)
+                    .align_child(Align::Center, Align::Center)
+                    .on_click(move |_| {
+                        let svc = SettingsService::read();
+                        let sr = svc.sunrise_draft.clone();
+                        let ss = svc.sunset_draft.clone();
+                        drop(svc);
+                        match NightLightService::set_schedule(&sr, &ss) {
+                            Ok(()) => {
+                                SettingsService::write().status_message = Some((
+                                    format!("Night Light schedule applied ({sr}–{ss})"),
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                SettingsService::write().status_message = Some((err, true));
+                            }
+                        }
+                        amane::request_frame();
+                    })
+                    .child(
+                        Text::new("Apply Schedule")
+                            .size(typography::CAPTION)
+                            .weight(Weight::SemiBold)
+                            .color(tokens.text_on_accent)
+                            .font(&tokens.font_sans),
+                    ),
+            ),
+        ])
+        .gap(12.0)
+        .align(Align::End);
+
+        nl_col_children.push(Box::new(schedule_row));
+        nl_card_h += 56.0;
+    }
 
     let night_light_card = Rectangle::new()
         .width(Parent)
-        .height(130.0)
+        .height(nl_card_h)
         .radius(radius::IOS_WIDGET_SM)
         .fill(tokens.surface)
         .border(1.0, tokens.border_specular)
         .shadow(clay_card_shadow())
         .padding(pad_all(14.0))
-        .child(
-            Column::new(vec![
-                Box::new(
-                    Row::new(vec![
-                        Box::new(
-                            Column::new(vec![
-                                Box::new(
-                                    Text::new("Night Light (wlsunset)")
-                                        .size(typography::BODY)
-                                        .weight(Weight::SemiBold)
-                                        .color(tokens.text_primary)
-                                        .font(&tokens.font_sans),
-                                ),
-                                Box::new(
-                                    Text::new(format!(
-                                        "Filters blue light to reduce eye strain — Mode: {}",
-                                        if nl_mode == "location" {
-                                            "Automatic (Sunset)"
-                                        } else {
-                                            "Manual"
-                                        }
-                                    ))
-                                    .size(typography::SECONDARY)
-                                    .color(tokens.text_muted)
-                                    .font(&tokens.font_sans),
-                                ),
-                            ])
-                            .gap(4.0)
-                            .width(550.0),
-                        ),
-                        Box::new(components::pill_switch(nl_enabled, tokens, || {
-                            NightLightService::toggle();
-                        })),
-                    ])
-                    .gap(12.0)
-                    .align(Align::Center)
-                    .width(Parent),
-                ),
-                Box::new(
-                    Text::new("Target Color Temperature")
-                        .size(typography::CAPTION)
-                        .weight(Weight::Medium)
-                        .color(tokens.text_secondary)
-                        .font(&tokens.font_sans),
-                ),
-                Box::new(Row::new(temp_buttons).gap(8.0)),
-            ])
-            .gap(8.0),
-        );
+        .child(Column::new(nl_col_children).gap(8.0).width(Parent));
     rows.push(Box::new(night_light_card));
 
     Box::new(Column::new(rows).gap(12.0).width(Parent))
@@ -2438,7 +3564,8 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                     Color::rgba(60, 220, 120, 150)
                 },
             )
-            .padding(pad_sym(12.0, 6.0))
+            .padding(pad_sym(12.0, 0.0))
+            .align_child(Align::Start, Align::Center)
             .child(
                 Text::new(format!("󰋽 {st}"))
                     .size(typography::SECONDARY)
@@ -2460,7 +3587,7 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &g in gaps_opts {
         let is_cur = (cur_gap - g).abs() < 0.5;
         let btn = Rectangle::new()
-            .width(68.0)
+            .width(101.0)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2477,7 +3604,8 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.gaps = g;
@@ -2537,7 +3665,7 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(w, label) in widths {
         let is_cur = (cur_col - w).abs() < 0.05;
         let btn = Rectangle::new()
-            .width(115.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2554,7 +3682,8 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.default_column_width = w;
@@ -2613,7 +3742,7 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(mode, label) in centers {
         let is_cur = cur_center == mode;
         let btn = Rectangle::new()
-            .width(115.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2630,7 +3759,8 @@ fn render_workspaces_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.center_focused_column = mode.to_string();
@@ -2727,7 +3857,7 @@ fn render_animations_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                     });
                 })),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
@@ -2746,7 +3876,7 @@ fn render_animations_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(d, label) in durations {
         let is_cur = cur_dur == d;
         let btn = Rectangle::new()
-            .width(140.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2763,7 +3893,8 @@ fn render_animations_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.animation_duration_ms = d;
@@ -2822,7 +3953,7 @@ fn render_animations_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(c, label) in curves {
         let is_cur = cur_curve == c;
         let btn = Rectangle::new()
-            .width(135.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2839,7 +3970,8 @@ fn render_animations_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.animation_curve = c.to_string();
@@ -2905,7 +4037,7 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &r in radii {
         let is_cur = (cur_r - r).abs() < 0.5;
         let btn = Rectangle::new()
-            .width(76.0)
+            .width(122.8)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2922,7 +4054,8 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.corner_radius = r;
@@ -2977,7 +4110,7 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &b in borders {
         let is_cur = (cur_bw - b).abs() < 0.5;
         let btn = Rectangle::new()
-            .width(76.0)
+            .width(122.8)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -2994,7 +4127,8 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.border_width = b;
@@ -3054,7 +4188,7 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(op, label) in opacities {
         let is_cur = (cur_op - op).abs() < 0.03;
         let btn = Rectangle::new()
-            .width(105.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -3071,7 +4205,8 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.active_window_opacity = op;
@@ -3125,132 +4260,466 @@ fn render_window_rules_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
 // 7. KEYBOARD SHORTCUTS TAB
 // ---------------------------------------------------------------------------
 
+fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+fn shortcut_category_icon(category: &str) -> &'static str {
+    match category {
+        "Shell & Apps" => "󰀻",
+        "Windows & Tiling" => "󰖲",
+        "Workspaces" => "󰨇",
+        "System & Media" => "󰒓",
+        _ => "󰌌",
+    }
+}
+
 fn render_shortcuts_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
+    let binds = NiriConfigService::read().state.shortcuts.clone();
+    let (editing_id, draft, active_filter, status_message) = {
+        let svc = SettingsService::read();
+        let (editing_id, draft) = match &svc.shortcut_edit {
+            ShortcutEditState::Editing { id, draft } => (Some(id.clone()), draft.clone()),
+            ShortcutEditState::Idle => (None, String::new()),
+        };
+        (
+            editing_id,
+            draft,
+            svc.shortcut_filter.clone(),
+            svc.status_message.clone(),
+        )
+    };
+
     let mut rows: Vec<Box<dyn Widget>> = Vec::new();
 
-    let shell_shortcuts = &[
-        (
-            "Super / Mod+D / Mod+Space",
-            "Start Menu & App Launcher",
-            "󰀻",
-        ),
-        (
-            "Mod+W / Mod+C / Mod+A",
-            "Control Center & Quick Settings",
-            "󰒓",
-        ),
-        ("Mod+N", "Notification Center HUD", "󰂚"),
-        ("Mod+I / Mod+Shift+Comma", "Amane Settings Window", "󰒓"),
-        (
-            "Ctrl+Mod+Up / Down",
-            "Navigate Workspaces (Vertical Axis)",
-            "󰘳",
-        ),
+    if let Some((msg, is_err)) = status_message {
+        let banner = Rectangle::new()
+            .width(Parent)
+            .height(34.0)
+            .radius(radius::SM)
+            .fill(if is_err {
+                tokens.danger_subtle
+            } else {
+                tokens.accent_subtle
+            })
+            .border(
+                1.0,
+                if is_err {
+                    tokens.border_danger
+                } else {
+                    tokens.border_focus
+                },
+            )
+            .padding(pad_sym(12.0, 6.0))
+            .align_child(Align::Start, Align::Center)
+            .child(
+                Text::new(truncate_ellipsis(&msg, 74))
+                    .size(typography::SECONDARY)
+                    .weight(Weight::Medium)
+                    .color(if is_err {
+                        tokens.danger
+                    } else {
+                        tokens.text_primary
+                    })
+                    .font(&tokens.font_sans),
+            );
+        rows.push(Box::new(banner));
+    }
+
+    // Category filter bar
+    const FILTERS: &[(&str, f32)] = &[
+        ("All", 54.0),
+        ("Shell & Apps", 112.0),
+        ("Windows & Tiling", 142.0),
+        ("Workspaces", 104.0),
+        ("System & Media", 132.0),
+    ];
+    let mut filter_pills: Vec<Box<dyn Widget>> = Vec::new();
+    for &(cat, pill_w) in FILTERS {
+        let is_selected = active_filter == cat;
+        let pill = Rectangle::new()
+            .width(pill_w)
+            .height(28.0)
+            .radius(radius::PILL)
+            .fill(if is_selected {
+                tokens.surface_active
+            } else {
+                tokens.surface_elevated
+            })
+            .border(1.0, clay_border_color(tokens, is_selected))
+            .padding(pad_sym(10.0, 0.0))
+            .cursor(Pointer)
+            .align_child(Align::Center, Align::Center)
+            .on_click(move |_| {
+                {
+                    let mut svc = SettingsService::write();
+                    svc.shortcut_filter = cat.to_string();
+                    svc.shortcut_edit = ShortcutEditState::Idle;
+                }
+                amane::clear_focus();
+                amane::request_frame();
+            })
+            .child(
+                Text::new(cat)
+                    .size(typography::BADGE)
+                    .weight(if is_selected {
+                        Weight::SemiBold
+                    } else {
+                        Weight::Medium
+                    })
+                    .color(if is_selected {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .font(&tokens.font_sans),
+            );
+        filter_pills.push(Box::new(pill));
+    }
+
+    rows.push(Box::new(
+        Row::new(filter_pills)
+            .gap(6.0)
+            .align(Align::Center)
+            .width(Parent),
+    ));
+
+    let filtered: Vec<_> = binds
+        .iter()
+        .filter(|b| active_filter == "All" || b.category == active_filter)
+        .collect();
+
+    if filtered.is_empty() {
+        rows.push(Box::new(
+            Rectangle::new()
+                .width(Parent)
+                .height(64.0)
+                .radius(CLAY_TILE_RADIUS)
+                .fill(tokens.surface)
+                .border(1.0, tokens.border_specular)
+                .align_child(Align::Center, Align::Center)
+                .child(
+                    Text::new("No Niri keybindings found in conf.d/*.kdl")
+                        .size(typography::BODY)
+                        .color(tokens.text_muted)
+                        .font(&tokens.font_sans),
+                ),
+        ));
+        return Box::new(Column::new(rows).gap(8.0).width(Parent));
+    }
+
+    const CATEGORY_ORDER: &[&str] = &[
+        "Shell & Apps",
+        "Windows & Tiling",
+        "Workspaces",
+        "System & Media",
     ];
 
-    let window_shortcuts = &[
-        ("Mod+Return", "Default Terminal Emulator", "󰞷"),
-        (
-            "Mod+Shift+Return",
-            "Terminal in Focused Window Directory",
-            "󰞷",
-        ),
-        ("Mod+Alt+Return", "Companion Terminal Sidecar", "󰞷"),
-        ("Mod+E", "Run-or-Raise File Explorer", "󰉋"),
-        ("Mod+B", "Run-or-Raise Web Browser", "󰈹"),
-        ("Mod+Q / Alt+F4", "Close Active Window", "󰅖"),
-        (
-            "Mod+Tab / Alt+Tab",
-            "Interactive Task Overview & Switcher",
-            "󰘲",
-        ),
-    ];
+    for &cat_name in CATEGORY_ORDER {
+        let cat_items: Vec<_> = filtered
+            .iter()
+            .copied()
+            .filter(|b| b.category == cat_name)
+            .collect();
+        if cat_items.is_empty() {
+            continue;
+        }
 
-    let system_shortcuts = &[
-        (
-            "Mod+Shift+S / Shift+Print",
-            "Interactive Screen Area Snip",
-            "󰹑",
-        ),
-        ("Ctrl+Shift+Escape", "Launch Task Manager (btop)", "󰘚"),
-        ("Ctrl+Alt+Delete / Mod+Shift+E", "Power & Session Menu", "󰐥"),
-    ];
-
-    type ShortcutDef = (&'static str, &'static str, &'static str);
-    type ShortcutCategory = (&'static str, &'static [ShortcutDef]);
-
-    let categories: &[ShortcutCategory] = &[
-        ("󰍹 Shell & Compositor", shell_shortcuts.as_slice()),
-        ("󰖲 Windows & Navigation", window_shortcuts.as_slice()),
-        ("󰒓 System & Tools", system_shortcuts.as_slice()),
-    ];
-
-    for &(cat_name, items) in categories {
         let cat_header = Rectangle::new()
             .width(Parent)
-            .height(30.0)
-            .padding(pad_sym(4.0, 6.0))
+            .height(28.0)
+            .padding(pad_sym(4.0, 4.0))
             .child(
-                Text::new(cat_name)
-                    .size(typography::BODY)
-                    .weight(Weight::SemiBold)
-                    .color(tokens.accent)
-                    .font(&tokens.font_sans),
+                Row::new(vec![
+                    Box::new(
+                        Text::new(format!(
+                            "{}  {}",
+                            shortcut_category_icon(cat_name),
+                            cat_name
+                        ))
+                        .size(typography::BODY)
+                        .weight(Weight::SemiBold)
+                        .color(tokens.accent)
+                        .font(&tokens.font_sans),
+                    ),
+                    Box::new(
+                        Text::new(format!("{} binds", cat_items.len()))
+                            .size(typography::BADGE)
+                            .color(tokens.text_muted)
+                            .font(&tokens.font_mono),
+                    ),
+                ])
+                .justify(amane::SpaceBetween)
+                .align(Align::Center)
+                .width(Parent),
             );
         rows.push(Box::new(cat_header));
 
-        for &(bind, desc, icon) in items {
-            let item = Rectangle::new()
-                .width(Parent)
-                .height(44.0)
-                .radius(radius::SM)
-                .fill(tokens.surface)
-                .border(1.0, tokens.border_specular)
-                .padding(pad_sym(14.0, 8.0))
-                .child(
-                    Row::new(vec![
-                        Box::new(
-                            Row::new(vec![
-                                Box::new(
-                                    Text::new(icon)
-                                        .size(16.0)
-                                        .color(tokens.accent)
-                                        .font(&tokens.font_mono),
-                                ),
-                                Box::new(
-                                    Text::new(desc)
-                                        .size(typography::BODY)
-                                        .weight(Weight::Medium)
-                                        .color(tokens.text_primary)
-                                        .font(&tokens.font_sans),
-                                ),
-                            ])
-                            .gap(10.0)
-                            .align(Align::Center)
-                            .width(320.0),
-                        ),
-                        Box::new(
-                            Rectangle::new()
-                                .width(220.0)
-                                .height(26.0)
-                                .radius(radius::SM)
-                                .fill(tokens.surface_elevated)
-                                .border(1.0, tokens.border_specular)
-                                .padding(pad_sym(10.0, 4.0))
-                                .child(
-                                    Text::new(bind)
-                                        .size(typography::BADGE)
-                                        .weight(Weight::SemiBold)
-                                        .color(tokens.accent)
-                                        .font(&tokens.font_mono),
-                                ),
-                        ),
-                    ])
-                    .gap(12.0)
-                    .align(Align::Center)
-                    .width(Parent),
-                );
-            rows.push(Box::new(item));
+        for bind in cat_items {
+            let is_editing = editing_id.as_deref() == Some(bind.id.as_str());
+            let bind_id = bind.id.clone();
+            let current_key = bind.key.clone();
+            let sublabel = format!(
+                "{} · {}",
+                truncate_ellipsis(bind.action.trim_end_matches(';'), 40),
+                bind.file_name
+            );
+
+            if is_editing {
+                let mut mod_chips: Vec<Box<dyn Widget>> = Vec::new();
+                for &(modifier, chip_w) in &[
+                    ("Ctrl", 52.0),
+                    ("Mod", 52.0),
+                    ("Alt", 48.0),
+                    ("Shift", 64.0),
+                ] {
+                    let active = has_shortcut_modifier(&draft, modifier);
+                    let chip = Rectangle::new()
+                        .width(chip_w)
+                        .height(26.0)
+                        .radius(radius::SM)
+                        .fill(if active {
+                            tokens.surface_active
+                        } else {
+                            tokens.surface_elevated
+                        })
+                        .border(1.0, clay_border_color(tokens, active))
+                        .padding(pad_sym(6.0, 0.0))
+                        .cursor(Pointer)
+                        .align_child(Align::Center, Align::Center)
+                        .on_click(move |_| {
+                            let next = {
+                                let mut svc = SettingsService::write();
+                                if let ShortcutEditState::Editing { ref mut draft, .. } =
+                                    svc.shortcut_edit
+                                {
+                                    let updated = toggle_shortcut_modifier(draft, modifier);
+                                    *draft = updated.clone();
+                                    updated
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            TextInput::set_text("shortcut-key-input", &next);
+                            amane::request_frame();
+                        })
+                        .child(
+                            Text::new(modifier)
+                                .size(typography::BADGE)
+                                .weight(Weight::SemiBold)
+                                .color(if active {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_secondary
+                                })
+                                .font(&tokens.font_mono),
+                        );
+                    mod_chips.push(Box::new(chip));
+                }
+
+                let save_id = bind_id.clone();
+                let save_btn = Rectangle::new()
+                    .width(58.0)
+                    .height(28.0)
+                    .radius(radius::SM)
+                    .fill(tokens.accent)
+                    .padding(pad_sym(10.0, 0.0))
+                    .cursor(Pointer)
+                    .align_child(Align::Center, Align::Center)
+                    .on_click(move |_| {
+                        let draft_now = match &SettingsService::read().shortcut_edit {
+                            ShortcutEditState::Editing { draft, .. } => draft.clone(),
+                            ShortcutEditState::Idle => String::new(),
+                        };
+                        commit_shortcut_edit(&save_id, &draft_now);
+                    })
+                    .child(
+                        Text::new("Save")
+                            .size(typography::BADGE)
+                            .weight(Weight::SemiBold)
+                            .color(tokens.text_on_accent)
+                            .font(&tokens.font_sans),
+                    );
+
+                let cancel_btn = Rectangle::new()
+                    .width(62.0)
+                    .height(28.0)
+                    .radius(radius::SM)
+                    .fill(tokens.surface)
+                    .border(1.0, tokens.border_hover)
+                    .padding(pad_sym(10.0, 0.0))
+                    .cursor(Pointer)
+                    .align_child(Align::Center, Align::Center)
+                    .on_click(move |_| {
+                        cancel_shortcut_edit();
+                    })
+                    .child(
+                        Text::new("Cancel")
+                            .size(typography::BADGE)
+                            .weight(Weight::Medium)
+                            .color(tokens.text_primary)
+                            .font(&tokens.font_sans),
+                    );
+
+                let submit_id = bind_id.clone();
+                let input_box = Rectangle::new()
+                    .width(410.0)
+                    .height(32.0)
+                    .radius(radius::SM)
+                    .fill(tokens.surface_elevated)
+                    .border(1.0, tokens.border_focus)
+                    .padding(pad_sym(10.0, 0.0))
+                    .align_child(Align::Start, Align::Center)
+                    .child(
+                        TextInput::new("shortcut-key-input")
+                            .size(typography::SECONDARY)
+                            .color(tokens.text_primary)
+                            .placeholder("e.g. Mod+Shift+E")
+                            .focused()
+                            .on_change(|text| {
+                                if let ShortcutEditState::Editing { ref mut draft, .. } =
+                                    SettingsService::write().shortcut_edit
+                                {
+                                    *draft = text;
+                                }
+                            })
+                            .on_submit(move |text| {
+                                commit_shortcut_edit(&submit_id, &text);
+                            }),
+                    );
+
+                let mut controls: Vec<Box<dyn Widget>> = Vec::new();
+                controls.push(Box::new(input_box));
+                controls.extend(mod_chips);
+
+                let card = Rectangle::new()
+                    .width(Parent)
+                    .height(94.0)
+                    .radius(CLAY_TILE_RADIUS)
+                    .fill(tokens.surface_active)
+                    .border(1.0, tokens.border_focus)
+                    .padding(pad_sym(12.0, 10.0))
+                    .child(
+                        Column::new(vec![
+                            Box::new(
+                                Row::new(vec![
+                                    Box::new(
+                                        Text::new(truncate_ellipsis(&bind.description, 44))
+                                            .size(typography::BODY)
+                                            .weight(Weight::SemiBold)
+                                            .color(tokens.text_primary)
+                                            .font(&tokens.font_sans),
+                                    ),
+                                    Box::new(
+                                        Row::new(vec![Box::new(save_btn), Box::new(cancel_btn)])
+                                            .gap(6.0)
+                                            .align(Align::Center),
+                                    ),
+                                ])
+                                .justify(amane::SpaceBetween)
+                                .align(Align::Center)
+                                .width(Parent),
+                            ),
+                            Box::new(
+                                Row::new(controls)
+                                    .gap(6.0)
+                                    .align(Align::Center)
+                                    .width(Parent),
+                            ),
+                        ])
+                        .gap(8.0)
+                        .width(Parent),
+                    );
+                rows.push(Box::new(card));
+            } else {
+                let item = Rectangle::new()
+                    .width(Parent)
+                    .height(50.0)
+                    .radius(CLAY_TILE_RADIUS)
+                    .fill(tokens.surface)
+                    .border(1.0, tokens.border_specular)
+                    .padding(pad_sym(12.0, 6.0))
+                    .child(
+                        Row::new(vec![
+                            Box::new(
+                                Row::new(vec![
+                                    Box::new(
+                                        Text::new(shortcut_category_icon(&bind.category))
+                                            .size(16.0)
+                                            .color(tokens.accent)
+                                            .font(&tokens.font_mono),
+                                    ),
+                                    Box::new(
+                                        Column::new(vec![
+                                            Box::new(
+                                                Text::new(truncate_ellipsis(&bind.description, 46))
+                                                    .size(typography::BODY)
+                                                    .weight(Weight::Medium)
+                                                    .color(tokens.text_primary)
+                                                    .font(&tokens.font_sans),
+                                            ),
+                                            Box::new(
+                                                Text::new(sublabel)
+                                                    .size(typography::CAPTION)
+                                                    .color(tokens.text_muted)
+                                                    .font(&tokens.font_mono),
+                                            ),
+                                        ])
+                                        .gap(2.0),
+                                    ),
+                                ])
+                                .gap(10.0)
+                                .align(Align::Center)
+                                .width(418.0),
+                            ),
+                            Box::new(
+                                Rectangle::new()
+                                    .width(210.0)
+                                    .height(30.0)
+                                    .radius(radius::SM)
+                                    .fill(tokens.surface_elevated)
+                                    .border(1.0, tokens.border_specular)
+                                    .padding(pad_sym(10.0, 0.0))
+                                    .cursor(Pointer)
+                                    .align_child(Align::Center, Align::Center)
+                                    .on_click(move |_| {
+                                        start_shortcut_edit(&bind_id, &current_key);
+                                    })
+                                    .child(
+                                        Row::new(vec![
+                                            Box::new(
+                                                Text::new(truncate_ellipsis(&bind.key, 20))
+                                                    .size(typography::BADGE)
+                                                    .weight(Weight::SemiBold)
+                                                    .color(tokens.accent)
+                                                    .font(&tokens.font_mono),
+                                            ),
+                                            Box::new(
+                                                Text::new("󰏫")
+                                                    .size(12.0)
+                                                    .color(tokens.text_muted)
+                                                    .font(&tokens.font_mono),
+                                            ),
+                                        ])
+                                        .justify(amane::SpaceBetween)
+                                        .align(Align::Center)
+                                        .width(Parent)
+                                        .height(Parent),
+                                    ),
+                            ),
+                        ])
+                        .justify(amane::SpaceBetween)
+                        .align(Align::Center)
+                        .width(Parent),
+                    );
+                rows.push(Box::new(item));
+            }
         }
     }
 
@@ -3302,7 +4771,7 @@ fn render_input_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                     });
                 })),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
@@ -3345,7 +4814,7 @@ fn render_input_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                     });
                 })),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
@@ -3359,7 +4828,7 @@ fn render_input_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
     for &(d, label) in delays {
         let is_cur = cur_del == d;
         let btn = Rectangle::new()
-            .width(115.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -3376,7 +4845,8 @@ fn render_input_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = NiriConfigService::update_and_validate(|s| {
                     s.repeat_delay = d;
@@ -3472,7 +4942,8 @@ fn render_audio_bluetooth_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         .radius(radius::SM)
                         .fill(tokens.accent)
                         .cursor(Pointer)
-                        .padding(pad_sym(12.0, 6.0))
+                        .padding(pad_sym(12.0, 0.0))
+                        .align_child(Align::Center, Align::Center)
                         .on_click(|_| {
                             crate::ui::control_center::toggle();
                         })
@@ -3480,12 +4951,12 @@ fn render_audio_bluetooth_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                             Text::new("Open HUD")
                                 .size(typography::SECONDARY)
                                 .weight(Weight::SemiBold)
-                                .color(tokens.surface)
+                                .color(tokens.text_on_accent)
                                 .font(&tokens.font_sans),
                         ),
                 ),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
@@ -3531,7 +5002,8 @@ fn render_audio_bluetooth_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         .fill(tokens.surface_elevated)
                         .border(1.0, tokens.border_specular)
                         .cursor(Pointer)
-                        .padding(pad_sym(12.0, 6.0))
+                        .padding(pad_sym(12.0, 0.0))
+                        .align_child(Align::Center, Align::Center)
                         .on_click(|_| {
                             let _ = std::process::Command::new("sh")
                                 .args(["-c", "which blueman-manager >/dev/null && blueman-manager &"])
@@ -3546,7 +5018,7 @@ fn render_audio_bluetooth_tab(tokens: &ThemeTokens) -> Box<dyn Widget> {
                         ),
                 ),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
@@ -3641,7 +5113,7 @@ fn render_system_power_tab(
     for &(to_sec, label) in timeouts {
         let is_cur = cur_to == to_sec;
         let btn = Rectangle::new()
-            .width(85.0)
+            .width(155.5)
             .height(30.0)
             .radius(radius::SM)
             .fill(if is_cur {
@@ -3658,7 +5130,8 @@ fn render_system_power_tab(
                 },
             )
             .cursor(Pointer)
-            .padding(pad_sym(10.0, 4.0))
+            .padding(pad_sym(8.0, 0.0))
+            .align_child(Align::Center, Align::Center)
             .on_click(move |_| {
                 let _ = ConfigService::update_and_save(|m| {
                     m.osd.timeout_ms = to_sec * 1000;
@@ -3742,7 +5215,8 @@ fn render_system_power_tab(
                         .radius(radius::SM)
                         .fill(tokens.accent)
                         .cursor(Pointer)
-                        .padding(pad_sym(12.0, 6.0))
+                        .padding(pad_sym(12.0, 0.0))
+                        .align_child(Align::Center, Align::Center)
                         .on_click(|_| {
                             crate::ui::powermenu::toggle();
                         })
@@ -3750,16 +5224,200 @@ fn render_system_power_tab(
                             Text::new("Open Powermenu")
                                 .size(typography::SECONDARY)
                                 .weight(Weight::SemiBold)
-                                .color(tokens.surface)
+                                .color(tokens.text_on_accent)
                                 .font(&tokens.font_sans),
                         ),
                 ),
             ])
-            .gap(12.0)
+            .justify(amane::SpaceBetween)
             .align(Align::Center)
             .width(Parent),
         );
     rows.push(Box::new(power_card));
+
+    // 4. Power Profile (powerprofilesctl)
+    let cur_profile = SettingsService::read().power_profile.clone();
+    let profiles: &[(&str, &str)] = &[
+        ("performance", "󱐋 Performance"),
+        ("balanced", "󰔏 Balanced"),
+        ("power-saver", "󰌪 Power Saver"),
+    ];
+    let mut profile_buttons: Vec<Box<dyn Widget>> = Vec::new();
+    for &(val, lbl) in profiles {
+        let is_cur = cur_profile == val;
+        let btn = Rectangle::new()
+            .width(200.0)
+            .height(32.0)
+            .radius(radius::SM)
+            .fill(if is_cur {
+                tokens.surface_active
+            } else {
+                tokens.surface_elevated
+            })
+            .border(
+                1.0,
+                if is_cur {
+                    tokens.accent
+                } else {
+                    tokens.border_specular
+                },
+            )
+            .cursor(Pointer)
+            .align_child(Align::Center, Align::Center)
+            .on_click(move |_| {
+                set_power_profile(val);
+            })
+            .child(
+                Text::new(lbl)
+                    .size(typography::SECONDARY)
+                    .weight(if is_cur {
+                        Weight::SemiBold
+                    } else {
+                        Weight::Regular
+                    })
+                    .color(if is_cur {
+                        tokens.accent
+                    } else {
+                        tokens.text_primary
+                    })
+                    .font(&tokens.font_sans),
+            );
+        profile_buttons.push(Box::new(btn));
+    }
+    let (profile_grid, profile_grid_h) = adaptive_grid(profile_buttons, 3, 32.0, 8.0);
+
+    let profile_card = Rectangle::new()
+        .width(Parent)
+        .height(74.0 + profile_grid_h)
+        .radius(radius::IOS_WIDGET_SM)
+        .fill(tokens.surface)
+        .border(1.0, tokens.border_specular)
+        .shadow(clay_card_shadow())
+        .padding(pad_all(14.0))
+        .child(
+            Column::new(vec![
+                Box::new(
+                    Text::new("Power Profile (powerprofilesctl)")
+                        .size(typography::BODY)
+                        .weight(Weight::SemiBold)
+                        .color(tokens.text_primary)
+                        .font(&tokens.font_sans),
+                ),
+                Box::new(
+                    Text::new("Switch CPU/GPU power management profile for this session")
+                        .size(typography::SECONDARY)
+                        .color(tokens.text_muted)
+                        .font(&tokens.font_sans),
+                ),
+                profile_grid,
+            ])
+            .gap(8.0),
+        );
+    rows.push(Box::new(profile_card));
+
+    // 5. Shell Management: Restart Shell + Reset All Overrides
+    let shell_mgmt_card = Rectangle::new()
+        .width(Parent)
+        .height(84.0)
+        .radius(radius::IOS_WIDGET_SM)
+        .fill(tokens.surface)
+        .border(1.0, tokens.border_specular)
+        .shadow(clay_card_shadow())
+        .padding(pad_all(14.0))
+        .child(
+            Column::new(vec![
+                Box::new(
+                    Text::new("Shell Management")
+                        .size(typography::BODY)
+                        .weight(Weight::SemiBold)
+                        .color(tokens.text_primary)
+                        .font(&tokens.font_sans),
+                ),
+                Box::new(
+                    Row::new(vec![
+                        Box::new(
+                            Rectangle::new()
+                                .width(160.0)
+                                .height(32.0)
+                                .radius(radius::SM)
+                                .fill(tokens.accent)
+                                .cursor(Pointer)
+                                .align_child(Align::Center, Align::Center)
+                                .on_click(|_| {
+                                    if let Err(err) = std::process::Command::new("systemctl")
+                                        .args(["--user", "restart", "amane.service"])
+                                        .spawn()
+                                    {
+                                        SettingsService::write().status_message =
+                                            Some((format!("Restart failed: {err}"), true));
+                                        amane::request_frame();
+                                    }
+                                })
+                                .child(
+                                    Text::new("Restart Amane Shell")
+                                        .size(typography::CAPTION)
+                                        .weight(Weight::SemiBold)
+                                        .color(tokens.text_on_accent)
+                                        .font(&tokens.font_sans),
+                                ),
+                        ),
+                        Box::new(
+                            Rectangle::new()
+                                .width(170.0)
+                                .height(32.0)
+                                .radius(radius::SM)
+                                .fill(tokens.danger)
+                                .cursor(Pointer)
+                                .align_child(Align::Center, Align::Center)
+                                .on_click(|_| {
+                                    // Clear 99-amane-settings.kdl (same path logic as NiriConfigService)
+                                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                                    let dotfield_path = std::path::PathBuf::from(&home)
+                                        .join("dev/projects/dotfield/compositor/niri/conf.d/99-amane-settings.kdl");
+                                    let settings_path = if dotfield_path.exists() {
+                                        dotfield_path
+                                    } else {
+                                        std::path::PathBuf::from(&home)
+                                            .join(".config/niri/conf.d/99-amane-settings.kdl")
+                                    };
+                                    let res = std::fs::write(&settings_path, "")
+                                        .map_err(|e| format!("Failed clearing Niri overrides: {e}"))
+                                        .and_then(|()| {
+                                            ConfigService::update_and_save(|m| {
+                                                *m = crate::config::ShellManifest::default();
+                                            })
+                                            .map_err(|e| format!("Failed resetting shell.toml: {e}"))
+                                        })
+                                        .and_then(|()| {
+                                            NiriConfigService::update_and_validate(|s| {
+                                                *s = Default::default();
+                                            })
+                                            .map_err(|e| format!("Failed resetting Niri state: {e}"))
+                                        });
+                                    let mut svc = SettingsService::write();
+                                    svc.status_message = match res {
+                                        Ok(()) => Some((
+                                            "All overrides reset to defaults".to_string(),
+                                            false,
+                                        )),
+                                        Err(err) => Some((err, true)),
+                                    };
+                                })
+                                .child(
+                                    Text::new("Reset All Overrides")
+                                        .size(typography::CAPTION)
+                                        .weight(Weight::SemiBold)
+                                        .color(tokens.text_on_accent)
+                                        .font(&tokens.font_sans),
+                                ),
+                        ),
+                    ])
+                    .gap(12.0),
+                ),
+            ])
+            .gap(8.0),
+        );
+    rows.push(Box::new(shell_mgmt_card));
 
     Box::new(Column::new(rows).gap(12.0).width(Parent))
 }
@@ -3816,6 +5474,46 @@ mod tests {
         assert!(svc.open);
         assert_eq!(svc.selected, SettingsCategory::Display);
         drop(svc);
+        close();
+    }
+
+    #[test]
+    fn test_wallpaper_grid_helpers_scale_beyond_six() {
+        assert_eq!(wallpaper_card_height(3), 94.0);
+        assert_eq!(wallpaper_card_height(6), 140.0);
+        assert_eq!(wallpaper_card_height(7), 186.0);
+        assert_eq!(wallpaper_card_height(11), 232.0);
+        assert_eq!(format_wallpaper_label("W1.jpeg"), "W1.jpeg");
+        assert_eq!(
+            format_wallpaper_label("pixiewall-hk4uww-3840x2160.jpg"),
+            "pixiewall-hk4uww-3840…"
+        );
+    }
+
+    #[test]
+    fn test_shortcut_edit_lifecycle() {
+        let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
+        open_category(SettingsCategory::Shortcuts);
+        assert!(!cancel_shortcut_edit());
+
+        start_shortcut_edit("08-binds.kdl:10", "Mod+E");
+        {
+            let svc = SettingsService::read();
+            assert_eq!(
+                svc.shortcut_edit,
+                ShortcutEditState::Editing {
+                    id: "08-binds.kdl:10".to_string(),
+                    draft: "Mod+E".to_string(),
+                }
+            );
+        }
+
+        assert!(cancel_shortcut_edit());
+        assert_eq!(
+            SettingsService::read().shortcut_edit,
+            ShortcutEditState::Idle
+        );
+        assert!(!cancel_shortcut_edit());
         close();
     }
 }

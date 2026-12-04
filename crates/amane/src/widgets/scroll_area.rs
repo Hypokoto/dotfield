@@ -67,7 +67,7 @@ impl Widget for ScrollArea {
     }
 
     fn draw(&self, renderer: &mut Renderer, area: Area) {
-        let mut inside = renderer.group();
+        let mut inside = renderer.clipped_group(area);
 
         self.child.draw(&mut inside, self.child_area(area));
 

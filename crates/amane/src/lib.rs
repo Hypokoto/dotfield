@@ -64,3 +64,8 @@ pub use widgets::{
 pub use placement::Justify::{SpaceAround, SpaceBetween, SpaceEvenly};
 pub use placement::Size::Parent;
 pub use window::{Window, close_window, open_window, window_size};
+
+/// Clear any active text-input keyboard focus so window key handlers resume cleanly.
+pub fn clear_focus() {
+    input::focus::clear();
+}

@@ -2,9 +2,11 @@ use std::rc::Rc;
 
 use crate::Scroll;
 use crate::graphics::Area;
-use crate::input::{Handlers, PIXELS_PER_LINE, Target, clip};
+use crate::input::{Handlers, Target, clip};
 
 use super::{ScrollArea, offsets};
+
+const SCROLL_STEP_PX: f32 = 36.0;
 
 pub fn collect_targets(scroll_area: &ScrollArea, area: Area, targets: &mut Vec<Target>) {
     let id = scroll_area.id;
@@ -12,7 +14,7 @@ pub fn collect_targets(scroll_area: &ScrollArea, area: Area, targets: &mut Vec<T
 
     let on_scroll = move |scroll: Scroll| {
         let current = offsets::get(id).clamp(0.0, farthest);
-        let moved = scroll.y * PIXELS_PER_LINE;
+        let moved = scroll.y * SCROLL_STEP_PX;
 
         let offset = (current + moved).clamp(0.0, farthest);
 

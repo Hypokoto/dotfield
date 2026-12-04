@@ -2,16 +2,18 @@
 Description=Amane Wayland Desktop Shell Daemon for Niri
 ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
 PartOf=graphical-session.target
-After=graphical-session.target
+After=graphical-session.target niri.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sleep 1
 ExecStart=%h/.local/bin/amane --foreground
 AppArmorProfile=-dotfield-daemon
 Restart=always
 RestartSec=1
 Slice=session.slice
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=graphical-session.target

@@ -230,9 +230,14 @@ impl WaylandApp {
 
     pub fn run(&mut self) {
         while self.state.running {
-            self.event_loop
-                .dispatch(None, &mut self.state)
-                .expect("failed to dispatch events");
+            if let Some(err) = self.state.connection.protocol_error() {
+                eprintln!("amane: fatal Wayland protocol error: {err:?}");
+                break;
+            }
+            if let Err(err) = self.event_loop.dispatch(None, &mut self.state) {
+                eprintln!("amane: event loop dispatch error: {err}");
+                break;
+            }
         }
     }
 }

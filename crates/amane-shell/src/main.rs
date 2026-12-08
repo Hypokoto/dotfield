@@ -421,7 +421,8 @@ fn ipc_terminal_manager_handler(args: &[String]) -> String {
         ui::start_menu::open_with_query(&query);
         "terminal command queued".to_string()
     } else {
-        let is_open = ui::start_menu::StartMenuService::read().open;
+        let is_open =
+            ui::modal_manager::ModalManager::is_open(ui::modal_manager::ModalType::StartMenu);
         if is_open {
             ui::start_menu::close();
             "terminal-manager closed".to_string()
@@ -501,7 +502,10 @@ fn run_shell(config_path: Option<PathBuf>, no_bar: bool) -> anyhow::Result<()> {
         }
     };
     config::ConfigService::write().manifest = manifest.clone();
-    services::appearance::AppearanceService::reconcile_theme(&manifest);
+    let reconcile_manifest = manifest.clone();
+    std::thread::spawn(move || {
+        services::appearance::AppearanceService::reconcile_theme(&reconcile_manifest);
+    });
 
     // Clean up stale IPC socket if present (safe since we hold the lock)
     let sock = amane::ipc_socket();
@@ -514,7 +518,6 @@ fn run_shell(config_path: Option<PathBuf>, no_bar: bool) -> anyhow::Result<()> {
     services::tray::TrayService::start();
     services::battery::BatteryMonitor::start();
     services::telemetry::TelemetryService::start();
-    services::cava::CavaService::start();
 
     // Start notification auto-dismiss timer worker
     ui::notifications::start_expiry_worker();

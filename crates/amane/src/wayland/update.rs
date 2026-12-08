@@ -97,8 +97,7 @@ impl OpenWindow {
         self.role.commit();
 
         // nothing is drawn until showing the window brings a new configure
-        self.width = 0;
-        self.height = 0;
+        self.phase = super::surface::WindowPhase::Hidden;
 
         // a frame callback asked for before hiding may never come
         self.frame_requested = false;

@@ -22,6 +22,10 @@ pub struct Battery {
 
 // polled, the kernel only exposes the charge as files
 impl Service for Battery {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         let mut battery = Self {
             path: find(),

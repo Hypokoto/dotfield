@@ -49,26 +49,27 @@ impl Service for CavaService {
 }
 
 impl CavaService {
-    /// Starts the background cava visualizer listener.
+    /// Starts the background cava visualizer listener (idempotent, lazy-safe).
     pub fn start() {
-        // Only attempt to start if cava executable exists
-        let which_cava = Command::new("which")
-            .arg("cava")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        if !which_cava.map(|s| s.success()).unwrap_or(false) {
-            return;
-        }
-
-        thread::spawn(|| {
-            loop {
-                if let Err(_e) = Self::run_cava_reader() {
-                    // Backoff before restarting cava
-                    thread::sleep(Duration::from_secs(3));
+        static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        STARTED.get_or_init(|| {
+            thread::spawn(|| {
+                loop {
+                    match Self::run_cava_reader() {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                        {
+                            break;
+                        }
+                        Err(_) => {
+                            // Backoff before restarting cava
+                            thread::sleep(Duration::from_secs(3));
+                        }
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -120,7 +121,9 @@ impl CavaService {
                 SPECTRUM_BARS.store(Arc::new(float_bars));
 
                 // Only wake Amane frame pipeline if Control Center is open
-                if crate::ui::control_center::ControlCenterService::read().is_open() {
+                if crate::ui::modal_manager::ModalManager::is_open(
+                    crate::ui::modal_manager::ModalType::ControlCenter,
+                ) {
                     let _ = CavaSignal::write();
                     amane::request_frame();
                 }
@@ -128,7 +131,9 @@ impl CavaService {
                 // Silence: park spectrum bars to zero to allow 0 Hz render parking
                 if IS_ACTIVE.swap(false, Ordering::Relaxed) {
                     SPECTRUM_BARS.store(Arc::new(vec![0.0; CAVA_BAR_COUNT]));
-                    if crate::ui::control_center::ControlCenterService::read().is_open() {
+                    if crate::ui::modal_manager::ModalManager::is_open(
+                        crate::ui::modal_manager::ModalType::ControlCenter,
+                    ) {
                         let _ = CavaSignal::write();
                         amane::request_frame();
                     }

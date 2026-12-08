@@ -1,9 +1,10 @@
 use std::time::Instant;
 
 use smithay_client_toolkit::compositor::FrameCallbackData;
+use wayland_client::Proxy;
 
 use crate::frame;
-use crate::graphics::Renderer;
+use crate::graphics::{Gpu, Renderer};
 use crate::timing::{self, Timing};
 
 use super::surface::OpenWindow;
@@ -12,11 +13,12 @@ impl OpenWindow {
     // one frame: run the view, send its settings, draw it and show it
     pub fn redraw(&mut self) {
         let started = Instant::now();
+        let (initial_width, initial_height) = self.phase.size();
 
         let (content, reads) = frame::run_view(
             || self.view.run(),
-            self.width,
-            self.height,
+            initial_width,
+            initial_height,
             self.scale_factor,
         );
 
@@ -29,10 +31,9 @@ impl OpenWindow {
 
         self.update_surface(&content);
 
-        // 0 until the compositor configures the window, and again while it is hidden
-        if self.width == 0 || self.height == 0 {
+        let super::surface::WindowPhase::Visible { width, height } = self.phase else {
             return;
-        }
+        };
 
         let (root, on_key) = content.into_parts();
 
@@ -43,13 +44,7 @@ impl OpenWindow {
             return;
         };
 
-        let frame = frame::build(
-            root.as_ref(),
-            self.width,
-            self.height,
-            self.scale,
-            self.scale_factor,
-        );
+        let frame = frame::build(root.as_ref(), width, height, self.scale, self.scale_factor);
 
         // some widgets read services while drawing
         self.reads.extend(frame.reads);
@@ -72,6 +67,11 @@ impl OpenWindow {
 
         let presented = self.present(frame.renderer);
 
+        if presented {
+            static FIRST_PRESENT: std::sync::Once = std::sync::Once::new();
+            FIRST_PRESENT.call_once(|| timing::startup("first_present"));
+        }
+
         let timing = Timing {
             started,
             viewed,
@@ -79,7 +79,7 @@ impl OpenWindow {
             presented: Instant::now(),
         };
 
-        timing::log(name, self.width, self.height, self.last_frame, &timing);
+        timing::log(name, width, height, self.last_frame, &timing);
 
         self.last_frame = Some(started);
 
@@ -94,7 +94,7 @@ impl OpenWindow {
          * a hidden or unconfigured window gets no frame callbacks,
          * so the view runs right away to see if the window should show
          */
-        if self.width == 0 {
+        if !self.phase.is_visible() {
             self.redraw();
 
             return;
@@ -130,32 +130,32 @@ impl OpenWindow {
      * out with the commit that presenting the frame makes
      */
     fn present(&mut self, renderer: Renderer) -> bool {
+        let (width, height) = self.phase.size();
         let (buffer_width, buffer_height) = match &self.fractional {
             // a buffer at the exact scale, shown back at the window's size
             Some(fractional) => {
-                let width = self.width as i32;
-                let height = self.height as i32;
-
-                fractional.viewport.set_destination(width, height);
+                fractional
+                    .viewport
+                    .set_destination(width as i32, height as i32);
 
                 (
-                    to_real_pixels(self.width, self.scale),
-                    to_real_pixels(self.height, self.scale),
+                    to_real_pixels(width, self.scale),
+                    to_real_pixels(height, self.scale),
                 )
             }
 
             None => {
                 self.role.wl_surface().set_buffer_scale(self.scale as i32);
 
-                (
-                    self.width * self.scale as u32,
-                    self.height * self.scale as u32,
-                )
+                (width * self.scale as u32, height * self.scale as u32)
             }
         };
 
-        self.gpu
-            .draw(renderer.finish(), buffer_width, buffer_height)
+        let surface_ptr = self.role.wl_surface().id().as_ptr().cast();
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Gpu::new(self.display_ptr, surface_ptr));
+        gpu.draw(renderer.finish(), buffer_width, buffer_height)
     }
 }
 

@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sleep 1
+Environment=WGPU_BACKEND=vulkan
 ExecStart=%h/.local/bin/amane --foreground
 AppArmorProfile=-dotfield-daemon
 Restart=always

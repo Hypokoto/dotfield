@@ -23,21 +23,14 @@ pub enum ActiveView {
 }
 
 pub struct ControlCenterService {
-    pub active_view: Option<ActiveView>,
+    pub active_view: ActiveView,
     pub dnd: bool,
-}
-
-impl ControlCenterService {
-    #[inline]
-    pub fn is_open(&self) -> bool {
-        self.active_view.is_some()
-    }
 }
 
 impl Service for ControlCenterService {
     fn new() -> Self {
         Self {
-            active_view: None,
+            active_view: ActiveView::Main,
             dnd: false,
         }
     }
@@ -48,27 +41,18 @@ impl Service for ControlCenterService {
 }
 
 pub fn toggle() {
-    let is_open = {
-        let mut cc = ControlCenterService::write();
-        cc.active_view = match cc.active_view {
-            Some(_) => None,
-            None => Some(ActiveView::Main),
-        };
-        cc.is_open()
-    };
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::ControlCenter,
-        );
+    if crate::ui::modal_manager::ModalManager::toggle(
+        crate::ui::modal_manager::ModalType::ControlCenter,
+    ) {
+        crate::services::cava::CavaService::start();
+        ControlCenterService::write().active_view = ActiveView::Main;
     }
     amane::request_frame();
 }
 
 pub fn open() {
-    {
-        let mut cc = ControlCenterService::write();
-        cc.active_view = Some(ActiveView::Main);
-    }
+    crate::services::cava::CavaService::start();
+    ControlCenterService::write().active_view = ActiveView::Main;
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::ControlCenter,
     );
@@ -76,17 +60,17 @@ pub fn open() {
 }
 
 pub fn open_view(view: ActiveView) {
-    let should_open = {
-        let mut cc = ControlCenterService::write();
-        if cc.active_view == Some(view) {
-            cc.active_view = None;
-            false
-        } else {
-            cc.active_view = Some(view);
-            true
-        }
-    };
-    if should_open {
+    let already_open = crate::ui::modal_manager::ModalManager::is_open(
+        crate::ui::modal_manager::ModalType::ControlCenter,
+    );
+    let same_view = ControlCenterService::read().active_view == view;
+    if already_open && same_view {
+        crate::ui::modal_manager::ModalManager::close(
+            crate::ui::modal_manager::ModalType::ControlCenter,
+        );
+    } else {
+        crate::services::cava::CavaService::start();
+        ControlCenterService::write().active_view = view;
         crate::ui::modal_manager::ModalManager::open_exclusive(
             crate::ui::modal_manager::ModalType::ControlCenter,
         );
@@ -95,18 +79,17 @@ pub fn open_view(view: ActiveView) {
 }
 
 pub fn close() {
-    let mut cc = ControlCenterService::write();
-    cc.active_view = None;
+    crate::ui::modal_manager::ModalManager::close(
+        crate::ui::modal_manager::ModalType::ControlCenter,
+    );
     amane::request_frame();
 }
 
 pub fn control_center_panel() -> LayerWindow {
     let manifest = ConfigService::read().manifest.clone();
-    let cc = ControlCenterService::read();
-
-    let is_open = cc.is_open() && manifest.control_center.enabled;
-    let motion = crate::ui::animation::panel_motion("control_center", is_open);
-    if !motion.visible {
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::ControlCenter);
+    if !manifest.control_center.enabled || !motion.visible {
         return LayerWindow::new()
             .width(1.0)
             .height(1.0)
@@ -117,9 +100,10 @@ pub fn control_center_panel() -> LayerWindow {
             .child(Rectangle::new().width(Parent).height(Parent));
     }
 
+    let cc = ControlCenterService::read();
     let tokens = ThemeTokens::from_manifest(&manifest);
     let font = manifest.theme.font_family.clone();
-    let current_view = cc.active_view.unwrap_or_default();
+    let current_view = cc.active_view;
 
     let content: Column = match current_view {
         ActiveView::Main => {
@@ -242,11 +226,15 @@ pub fn control_center_panel() -> LayerWindow {
             left: 0,
         })
         .layer(Layer::Overlay)
-        .keyboard(if is_open {
-            Keyboard::OnDemand
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::ControlCenter,
+            ) {
+                Keyboard::OnDemand
+            } else {
+                Keyboard::None
+            },
+        )
         .input_region(components::bar_connected_input_region(
             380.0,
             panel_height,
@@ -596,7 +584,7 @@ fn render_subview_header(title: &str, icon: &str, tokens: &ThemeTokens, _font: &
         .align_child(Center, Center)
         .on_click(|_| {
             let mut cc = ControlCenterService::write();
-            cc.active_view = Some(ActiveView::Main);
+            cc.active_view = ActiveView::Main;
         })
         .child(
             Row::new(vec![
@@ -1113,7 +1101,7 @@ fn render_notifications_drawer(tokens: &ThemeTokens, _font: &str) -> Rectangle {
         .cursor(Pointer)
         .on_click(|_| {
             let mut cc = ControlCenterService::write();
-            cc.active_view = Some(ActiveView::Notifications);
+            cc.active_view = ActiveView::Notifications;
         })
         .padding(Padding {
             top: 6.0,
@@ -1511,30 +1499,29 @@ mod tests {
     #[test]
     fn test_control_center_service_default() {
         let svc = ControlCenterService::new();
-        assert!(!svc.is_open());
-        assert_eq!(svc.active_view, None);
+        assert_eq!(svc.active_view, ActiveView::Main);
         assert!(!svc.dnd);
     }
 
     #[test]
     fn test_control_center_lifecycle_and_views() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
+        close();
         toggle();
-        assert_eq!(
-            ControlCenterService::read().active_view,
-            Some(ActiveView::Main)
-        );
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::ControlCenter
+        ));
+        assert_eq!(ControlCenterService::read().active_view, ActiveView::Main);
         open_view(ActiveView::Network);
         assert_eq!(
             ControlCenterService::read().active_view,
-            Some(ActiveView::Network)
+            ActiveView::Network
         );
         open_view(ActiveView::Audio);
-        assert_eq!(
-            ControlCenterService::read().active_view,
-            Some(ActiveView::Audio)
-        );
+        assert_eq!(ControlCenterService::read().active_view, ActiveView::Audio);
         close();
-        assert!(!ControlCenterService::read().is_open());
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::ControlCenter
+        ));
     }
 }

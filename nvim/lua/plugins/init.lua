@@ -19,7 +19,7 @@ local ascii_header = {
 
 return {
   -- ==========================================================
-  -- Dashboard — snacks.nvim
+  -- Dashboard & Notifier — snacks.nvim (Minimal UI)
   -- ==========================================================
   {
     "folke/snacks.nvim",
@@ -27,13 +27,34 @@ return {
     lazy = false,
     opts = {
       animate = { enabled = false },
+      notifier = {
+        enabled = true,
+        style = "compact",
+      },
       dashboard = {
         enabled = true,
         preset = {
           header = table.concat(ascii_header, "\n"),
+          keys = {
+            { icon = " ", key = "f", desc = "Find File", action = ":lua Snacks.dashboard.pick('files')" },
+            { icon = " ", key = "n", desc = "New File", action = ":ene | startinsert" },
+            { icon = " ", key = "g", desc = "Find Text", action = ":lua Snacks.dashboard.pick('live_grep')" },
+            { icon = " ", key = "p", desc = "Language Profile", action = ":Profile" },
+            { icon = "󰒲 ", key = "l", desc = "Lazy", action = ":Lazy" },
+            { icon = " ", key = "q", desc = "Quit", action = ":qa" },
+          },
         },
         sections = {
-          { section = "header", hl = "MinimalDashboardHeader" },
+          { section = "header", hl = "MinimalDashboardHeader", padding = 1 },
+          function()
+            local ok, profiles = pcall(require, "profiles")
+            local label = ok and profiles.statusline():gsub("^%s+", ""):gsub("%s+$", "") or "[general]"
+            return {
+              text = { { "Profile " .. label, hl = "Comment" } },
+              align = "center",
+              padding = 1,
+            }
+          end,
           { section = "keys", gap = 1, padding = 1 },
           { section = "startup", hl = "MinimalDashboardFooter" },
         },
@@ -42,31 +63,20 @@ return {
   },
 
   -- ==========================================================
-  -- Mason — ensure the three toolchains are provisioned.
-  -- opts_extend keeps this list additive across other specs that
-  -- also touch ensure_installed, matching the merge-behavior fix
-  -- already established in this stack.
+  -- Mason — General-only base; language tools are synced per
+  -- active profile via :ProfileSync.
   -- ==========================================================
   {
     "williamboman/mason.nvim",
     opts = {
-      ensure_installed = {
-        "clangd",
-        "clang-format",
-        "jdtls",
-        "rust-analyzer",
-        "codelldb",
-        "pyright",
-        "ruff",
-      },
+      ensure_installed = {},
     },
     opts_extend = { "ensure_installed" },
   },
 
   -- ==========================================================
-  -- nvim-lspconfig — clangd, jdtls, rust_analyzer.
-  -- Actual server setup lives in lua/configs/lspconfig.lua,
-  -- loaded from here to keep this file spec-only.
+  -- nvim-lspconfig — General NvChad defaults only.
+  -- Language servers are enabled per-profile in lua/profiles/.
   -- ==========================================================
   {
     "neovim/nvim-lspconfig",
@@ -77,17 +87,13 @@ return {
   },
 
   -- ==========================================================
-  -- Treesitter — parser anchors for C/C++/Rust/Java.
+  -- Treesitter — General core parsers only.
+  -- Language parsers are installed per-profile via :ProfileSync.
   -- ==========================================================
   {
     "nvim-treesitter/nvim-treesitter",
     opts = {
       ensure_installed = {
-        "c",
-        "cpp",
-        "rust",
-        "java",
-        "python",
         "lua",
         "vim",
         "vimdoc",
@@ -99,13 +105,18 @@ return {
   },
 
   -- ==========================================================
-  -- File tree — forced to the right, <leader>e preserved.
+  -- File tree — minimal right sidebar, <leader>e preserved.
   -- ==========================================================
   {
     "nvim-tree/nvim-tree.lua",
     opts = {
       view = {
         side = "right",
+        width = 30,
+      },
+      renderer = {
+        root_folder_label = false,
+        indent_markers = { enable = false },
       },
     },
   },
@@ -122,11 +133,6 @@ return {
         }
       }
     }
-  },
-
-  {
-    "mfussenegger/nvim-jdtls",
-    ft = { "java" },
   },
 
   -- ==========================================================

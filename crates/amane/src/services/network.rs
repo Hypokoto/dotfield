@@ -36,6 +36,10 @@ pub struct Network {
  * changes all the time without a new connection
  */
 impl Service for Network {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         fetch()
     }

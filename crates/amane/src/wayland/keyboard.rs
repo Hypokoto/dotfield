@@ -23,6 +23,7 @@ impl KeyboardHandler for WaylandState {
         _: &[u32],
         _: &[Keysym],
     ) {
+        let changed = self.keyboard_focus.as_ref() != Some(surface);
         self.keyboard_focus = Some(surface.clone());
 
         // track which output has focus so overlays open on the right monitor
@@ -31,6 +32,12 @@ impl KeyboardHandler for WaylandState {
             .and_then(|window| window.output.clone())
         {
             self.focused_output = Some(output);
+        }
+
+        // clear any stale TextInput focus from a previous surface and let the new surface claim focus if needed
+        if changed {
+            focus::clear();
+            self.request_frame_on(surface);
         }
     }
 
@@ -42,10 +49,12 @@ impl KeyboardHandler for WaylandState {
         surface: &WlSurface,
         _: u32,
     ) {
-        self.keyboard_focus = None;
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            self.keyboard_focus = None;
 
-        // keys stop arriving, so no text input can stay focused
-        focus::clear();
+            // keys stop arriving, so no text input can stay focused
+            focus::clear();
+        }
 
         self.request_frame_on(surface);
     }

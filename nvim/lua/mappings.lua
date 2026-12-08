@@ -38,9 +38,10 @@ map({"n", "t"}, "<C-`>", function()
 end, { desc = "Toggle Terminal (VS Code style)" })
 
 -- Right-Click Menu
-map("n", "<RightMouse>", function()
+map({ "n", "v" }, "<RightMouse>", function()
+  require("menu.utils").delete_old_menus()
   vim.cmd.exec '"normal! \\<RightMouse>"'
-  local options = vim.bo.ft == "NvimTree" and "nvimtree" or "default"
+  local options = vim.bo.ft == "NvimTree" and "nvimtree" or "dotfield"
   require("menu").open(options, { mouse = true })
 end, { desc = "Open Context Menu" })
 

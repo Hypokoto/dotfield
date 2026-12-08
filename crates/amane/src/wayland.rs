@@ -46,14 +46,21 @@ use crate::scale::ScaleFactor;
 use crate::window::NamedWindow;
 use crate::{Cursor, LayerWindow, Monitor};
 
-use surface::{OpenWindow, View};
+use surface::OpenWindow;
+
+#[derive(Clone)]
+struct LazyPlainView {
+    id: usize,
+    view: fn() -> LayerWindow,
+    reads: std::collections::HashSet<std::any::TypeId>,
+}
 
 struct WaylandState {
     // every window has its own layer surface and gpu, and is dropped before the connection
     windows: Vec<OpenWindow>,
 
-    // plain layer views registered with app.window(), kept so they can be recreated if outputs reset
-    plain_views: Vec<fn() -> LayerWindow>,
+    // plain layer views that are currently hidden and have no Wayland surface or GPU allocated
+    lazy_plain_views: Vec<LazyPlainView>,
 
     // Circuit breaker tracking recreation attempts: view_id -> (last_attempt_time, consecutive_failures)
     recreate_attempts: std::collections::HashMap<usize, (std::time::Instant, u32)>,
@@ -151,14 +158,15 @@ impl WaylandApp {
         let event_loop = EventLoop::try_new().expect("failed to create event loop");
         let loop_handle = event_loop.handle();
 
+        crate::timing::startup("wayland_globals");
+
         let has_ipc = handlers.is_some();
-        let plain_views = views.clone();
 
         // windows per monitor are opened once the compositor describes each monitor
         let mut state = WaylandState {
             windows: Vec::new(),
 
-            plain_views,
+            lazy_plain_views: Vec::new(),
             recreate_attempts: std::collections::HashMap::new(),
 
             per_monitor,
@@ -201,7 +209,11 @@ impl WaylandApp {
         };
 
         for (id, view) in views.into_iter().enumerate() {
-            state.open(View::Plain { id, view }, None);
+            state.lazy_plain_views.push(LazyPlainView {
+                id,
+                view,
+                reads: std::collections::HashSet::new(),
+            });
         }
 
         for (name, view) in normal_views {
@@ -211,6 +223,8 @@ impl WaylandApp {
         if lock_view.is_some() {
             state.lock_state = Some(SessionLockState::new(&globals, &state.qh));
         }
+
+        crate::timing::startup("wayland_init_done");
 
         // a Lock::start before run() has no event loop to wake yet
         state.start_lock_if_asked();
@@ -230,6 +244,7 @@ impl WaylandApp {
 
     pub fn run(&mut self) {
         while self.state.running {
+            let _ = self.state.connection.flush();
             if let Some(err) = self.state.connection.protocol_error() {
                 eprintln!("amane: fatal Wayland protocol error: {err:?}");
                 break;

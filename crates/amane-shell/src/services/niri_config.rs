@@ -94,6 +94,18 @@ impl Service for NiriConfigService {
         svc
     }
 
+    fn initial() -> Option<Self> {
+        Some(Self {
+            state: NiriSettingsState::default(),
+        })
+    }
+
+    fn hydrate() {
+        let loaded = Self::new();
+        Self::write().state = loaded.state;
+        amane::request_frame();
+    }
+
     fn interval() -> Duration {
         Duration::from_secs(60)
     }

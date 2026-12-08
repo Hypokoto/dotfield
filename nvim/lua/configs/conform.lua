@@ -1,16 +1,16 @@
-local options = {
-  formatters_by_ft = {
-    lua = { "stylua" },
-    c = { "clang-format" },
-    cpp = { "clang-format" },
-    rust = { "rustfmt" },
-    python = { "ruff_format" },
-  },
+local formatters_by_ft = {
+  lua = { "stylua" },
+}
 
-  -- format_on_save = {
-  --   timeout_ms = 500,
-  --   lsp_fallback = true,
-  -- },
+local ok, profiles = pcall(require, "profiles")
+if ok then
+  for ft, fmts in pairs(profiles.formatters_by_ft()) do
+    formatters_by_ft[ft] = fmts
+  end
+end
+
+local options = {
+  formatters_by_ft = formatters_by_ft,
 }
 
 return options

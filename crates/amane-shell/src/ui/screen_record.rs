@@ -11,7 +11,6 @@ use crate::ui::components;
 use crate::ui::tokens::{ThemeTokens, radius, spacing, typography};
 
 pub struct ScreenRecordService {
-    pub open: bool,
     pub is_recording: bool,
     pub with_audio: bool,
     pub started_at: Option<Instant>,
@@ -33,7 +32,6 @@ impl Service for ScreenRecordService {
     fn new() -> Self {
         let recording = check_recording_status();
         Self {
-            open: false,
             is_recording: recording,
             with_audio: false,
             started_at: if recording {
@@ -68,31 +66,21 @@ impl Service for ScreenRecordService {
 }
 
 pub fn toggle() {
-    let is_open = {
-        let mut rec = ScreenRecordService::write();
-        rec.open = !rec.open;
-        rec.open
-    };
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::ScreenRecord,
-        );
-    }
+    crate::ui::modal_manager::ModalManager::toggle(
+        crate::ui::modal_manager::ModalType::ScreenRecord,
+    );
 }
 
 pub fn open() {
-    let mut rec = ScreenRecordService::write();
-    rec.open = true;
-    drop(rec);
-
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::ScreenRecord,
     );
 }
 
 pub fn close() {
-    let mut rec = ScreenRecordService::write();
-    rec.open = false;
+    crate::ui::modal_manager::ModalManager::close(
+        crate::ui::modal_manager::ModalType::ScreenRecord,
+    );
 }
 
 pub fn toggle_audio() {
@@ -165,11 +153,8 @@ pub fn stop_recording() {
 
 /// Renders the fullscreen centered Screen Recorder overlay dialog.
 pub fn screen_record_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let rec = ScreenRecordService::read();
-
-    let is_open = rec.open;
-    let motion = crate::ui::animation::panel_motion("screen_record", is_open);
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::ScreenRecord);
     if !motion.visible {
         return LayerWindow::new()
             .width(1.0)
@@ -180,6 +165,9 @@ pub fn screen_record_overlay() -> LayerWindow {
             .namespace("dotfield-shell-screen-record")
             .child(Rectangle::new().width(Parent).height(Parent));
     }
+
+    let manifest = ConfigService::read().manifest.clone();
+    let rec = ScreenRecordService::read();
 
     let tokens = ThemeTokens::from_manifest(&manifest);
     let font = manifest.theme.font_family.clone();
@@ -501,11 +489,15 @@ pub fn screen_record_overlay() -> LayerWindow {
         })
         .layer(Layer::Overlay)
         .space(Zone::Ignore)
-        .keyboard(if is_open {
-            Keyboard::OnDemand
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::ScreenRecord,
+            ) {
+                Keyboard::OnDemand
+            } else {
+                Keyboard::None
+            },
+        )
         .visible(motion.visible)
         .namespace("dotfield-shell-screen-record")
         .on_key(|key| match key {
@@ -541,21 +533,24 @@ mod tests {
     #[test]
     fn test_screen_record_service_default() {
         let rec = ScreenRecordService::new();
-        assert!(!rec.open);
         assert!(!rec.with_audio);
     }
 
     #[test]
     fn test_screen_record_toggle_and_close() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
-        ScreenRecordService::write().open = false;
+        close();
         toggle();
-        assert!(ScreenRecordService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::ScreenRecord
+        ));
 
         toggle_audio();
         assert!(ScreenRecordService::read().with_audio);
 
         close();
-        assert!(!ScreenRecordService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::ScreenRecord
+        ));
     }
 }

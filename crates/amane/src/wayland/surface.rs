@@ -22,6 +22,30 @@ use super::{
     scale::Fractional,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowPhase {
+    Unconfigured,
+    Visible { width: u32, height: u32 },
+    Hidden,
+}
+
+impl WindowPhase {
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::Visible { width, height } => (width, height),
+            Self::Unconfigured | Self::Hidden => (0, 0),
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        matches!(self, Self::Visible { width, height } if width > 0 && height > 0)
+    }
+
+    pub fn is_hidden(self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+}
+
 // one surface on screen, with everything it needs to draw and take input
 pub struct OpenWindow {
     pub view: View,
@@ -32,8 +56,7 @@ pub struct OpenWindow {
     // the input region last sent, so only a real change is sent again
     pub input_region: Option<Vec<InputArea>>,
 
-    pub width: u32,
-    pub height: u32,
+    pub phase: WindowPhase,
 
     pub scale: f32,
 
@@ -52,7 +75,8 @@ pub struct OpenWindow {
     pub on_key: Option<KeyHandler>,
 
     // the gpu draws into the surface, so it has to go first when both are dropped
-    pub gpu: Gpu,
+    pub display_ptr: *mut std::ffi::c_void,
+    pub gpu: Option<Gpu>,
 
     // none at whole scales; dropped before the role, since it belongs to its surface
     pub fractional: Option<Fractional>,
@@ -122,14 +146,20 @@ impl OpenWindow {
     pub fn resize(&mut self, width: u32, height: u32) {
         let (asked_width, asked_height) = self.asked_size();
 
-        self.width = match width {
+        let width = match width {
             0 => asked_width,
             width => width,
         };
 
-        self.height = match height {
+        let height = match height {
             0 => asked_height,
             height => height,
+        };
+
+        self.phase = if width > 0 && height > 0 {
+            WindowPhase::Visible { width, height }
+        } else {
+            WindowPhase::Unconfigured
         };
 
         self.redraw();

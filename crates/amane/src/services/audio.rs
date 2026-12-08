@@ -23,6 +23,10 @@ pub struct Audio {
 
 // event-driven, the sound server announces every volume change
 impl Service for Audio {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         let mut audio = Self::default();
 

@@ -44,6 +44,18 @@ pub use write::Write;
 pub trait Service: Send + Sync + Sized + 'static {
     fn new() -> Self;
 
+    /// Fast, non-blocking placeholder returned immediately on first read.
+    /// When `Some`, `store::find` publishes it without blocking and runs `hydrate()` on the service thread.
+    fn initial() -> Option<Self> {
+        None
+    }
+
+    /// Populates the service on its background thread when `initial()` returned `Some`.
+    fn hydrate() {
+        let fresh = Self::new();
+        *Self::write() = fresh;
+    }
+
     fn interval() -> Duration {
         Duration::from_secs(1)
     }

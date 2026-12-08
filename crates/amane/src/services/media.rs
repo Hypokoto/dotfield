@@ -21,6 +21,10 @@ pub struct Media {
  * the position while a track plays
  */
 impl Service for Media {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         let mut media = Self::default();
 

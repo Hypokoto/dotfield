@@ -31,6 +31,16 @@ M.ui = {
   statusline = {
     theme = "default",
     style = "default",
+    order = { "mode", "file", "git", "%=", "diagnostics", "lsp", "profile", "cursor" },
+    modules = {
+      profile = function()
+        local ok, profiles = pcall(require, "profiles")
+        if not ok then
+          return ""
+        end
+        return "%@v:lua.DotfieldProfileClick@%#St_pos_sep#" .. profiles.statusline() .. "%X"
+      end,
+    },
   },
   tabufline = {
     enabled = true,

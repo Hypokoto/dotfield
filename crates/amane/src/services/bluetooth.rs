@@ -31,6 +31,10 @@ pub struct Bluetooth {
  * which is simpler than following each device's own signals
  */
 impl Service for Bluetooth {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         let mut bluetooth = Self::default();
 

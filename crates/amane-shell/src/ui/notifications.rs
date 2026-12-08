@@ -135,7 +135,9 @@ pub fn notification_popups() -> LayerWindow {
     let notifications = Notifications::read();
     let notifs_list = notifications.list();
     let cc_service = crate::ui::control_center::ControlCenterService::read();
-    let cc_open = cc_service.is_open();
+    let cc_open = crate::ui::modal_manager::ModalManager::is_open(
+        crate::ui::modal_manager::ModalType::ControlCenter,
+    );
     let dnd_active = cc_service.dnd;
 
     let expired_popups = match EXPIRED_POPUPS.lock() {

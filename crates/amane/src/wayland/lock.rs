@@ -104,7 +104,7 @@ impl WaylandState {
 
         if self.windows.is_empty()
             && self.per_monitor.is_empty()
-            && self.plain_views.is_empty()
+            && self.lazy_plain_views.is_empty()
             && !self.has_ipc
         {
             self.running = false;

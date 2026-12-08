@@ -135,7 +135,14 @@ pub struct AppearanceService {
 
 impl Service for AppearanceService {
     fn new() -> Self {
-        let mut svc = Self {
+        let manifest = ConfigService::read().manifest.clone();
+        let current_font = if manifest.theme.font_family.is_empty() {
+            "JetBrainsMono Nerd Font".to_string()
+        } else {
+            manifest.theme.font_family
+        };
+        let current_wallpaper = manifest.theme.wallpaper.map(PathBuf::from);
+        Self {
             gtk_themes: Vec::new(),
             current_gtk_theme: "Adwaita-dark".to_string(),
             icon_themes: Vec::new(),
@@ -144,25 +151,77 @@ impl Service for AppearanceService {
             current_cursor_theme: "Bibata-Modern-Classic".to_string(),
             cursor_size: 24,
             font_families: Vec::new(),
-            current_font: "JetBrainsMono Nerd Font".to_string(),
+            current_font,
             wallpapers: Vec::new(),
-            current_wallpaper: None,
+            current_wallpaper,
             selected_palette_family: "All".to_string(),
             custom_profiles: Vec::new(),
             status_message: None,
-        };
-        svc.refresh_all();
-        svc
+        }
     }
 
     fn interval() -> Duration {
         Duration::from_secs(30)
     }
 
-    fn update(&mut self) -> bool {
-        let prev_wallpapers = self.wallpapers.clone();
-        self.refresh_all();
-        self.wallpapers != prev_wallpapers
+    fn listen() {
+        loop {
+            let gtk_themes = scan_gtk_themes();
+            let icon_themes = scan_icon_themes();
+            let cursor_themes = scan_cursor_themes();
+            let font_families = scan_font_families();
+            let wallpapers = scan_wallpapers();
+            let custom_profiles = load_custom_profiles();
+            let g_gtk = read_gsetting("gtk-theme").ok();
+            let g_icon = read_gsetting("icon-theme").ok();
+            let g_cursor = read_gsetting("cursor-theme").ok();
+            let g_font = read_gsetting("font-name").ok();
+            let g_size = read_gsetting("cursor-size")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok());
+            let manifest = ConfigService::read().manifest.clone();
+
+            {
+                let mut svc = Self::write();
+                let changed = svc.gtk_themes != gtk_themes
+                    || svc.icon_themes != icon_themes
+                    || svc.cursor_themes != cursor_themes
+                    || svc.font_families != font_families
+                    || svc.wallpapers != wallpapers
+                    || svc.custom_profiles != custom_profiles;
+                svc.gtk_themes = gtk_themes;
+                svc.icon_themes = icon_themes;
+                svc.cursor_themes = cursor_themes;
+                svc.font_families = font_families;
+                svc.wallpapers = wallpapers;
+                svc.custom_profiles = custom_profiles;
+                if let Some(t) = g_gtk {
+                    svc.current_gtk_theme = t;
+                }
+                if let Some(i) = g_icon {
+                    svc.current_icon_theme = i;
+                }
+                if let Some(c) = g_cursor {
+                    svc.current_cursor_theme = c;
+                }
+                if manifest.theme.font_family.is_empty()
+                    && let Some(f) = g_font
+                {
+                    svc.current_font = f;
+                }
+                if let Some(sz) = g_size {
+                    svc.cursor_size = sz;
+                }
+                if let Some(ref wp) = manifest.theme.wallpaper {
+                    svc.current_wallpaper = Some(PathBuf::from(wp));
+                }
+                if !changed {
+                    svc.quiet();
+                }
+            }
+
+            std::thread::sleep(Self::interval());
+        }
     }
 }
 
@@ -176,15 +235,7 @@ impl AppearanceService {
         }
     }
 
-    pub fn refresh_all(&mut self) {
-        self.gtk_themes = scan_gtk_themes();
-        self.icon_themes = scan_icon_themes();
-        self.cursor_themes = scan_cursor_themes();
-        self.font_families = scan_font_families();
-        self.wallpapers = scan_wallpapers();
-        self.custom_profiles = load_custom_profiles();
-
-        // Read current gsettings
+    pub fn refresh_gsettings(&mut self) {
         if let Ok(theme) = read_gsetting("gtk-theme") {
             self.current_gtk_theme = theme;
         }
@@ -194,7 +245,9 @@ impl AppearanceService {
         if let Ok(cursor) = read_gsetting("cursor-theme") {
             self.current_cursor_theme = cursor;
         }
-        if let Ok(font) = read_gsetting("font-name") {
+        if let Ok(font) = read_gsetting("font-name")
+            && ConfigService::read().manifest.theme.font_family.is_empty()
+        {
             self.current_font = font;
         }
         if let Ok(size_str) = read_gsetting("cursor-size")
@@ -202,6 +255,16 @@ impl AppearanceService {
         {
             self.cursor_size = sz;
         }
+    }
+
+    pub fn refresh_all(&mut self) {
+        self.gtk_themes = scan_gtk_themes();
+        self.icon_themes = scan_icon_themes();
+        self.cursor_themes = scan_cursor_themes();
+        self.font_families = scan_font_families();
+        self.wallpapers = scan_wallpapers();
+        self.custom_profiles = load_custom_profiles();
+        self.refresh_gsettings();
 
         let manifest = ConfigService::read().manifest.clone();
         if let Some(ref wp) = manifest.theme.wallpaper {
@@ -538,6 +601,7 @@ impl AppearanceService {
 
         {
             let mut svc = AppearanceService::write();
+            svc.refresh_gsettings();
             if !manifest.theme.font_family.is_empty() {
                 svc.current_font = manifest.theme.font_family.clone();
             }

@@ -68,16 +68,12 @@ pub static ACTIONS: &[PowerAction] = &[
 ];
 
 pub struct PowermenuService {
-    pub open: bool,
     pub selected: usize,
 }
 
 impl Service for PowermenuService {
     fn new() -> Self {
-        Self {
-            open: false,
-            selected: 0,
-        }
+        Self { selected: 0 }
     }
 
     fn interval() -> Duration {
@@ -86,23 +82,13 @@ impl Service for PowermenuService {
 }
 
 pub fn toggle() {
-    let is_open = {
-        let mut menu = PowermenuService::write();
-        menu.open = !menu.open;
-        menu.selected = 0;
-        menu.open
-    };
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::Powermenu,
-        );
-    }
+    PowermenuService::write().selected = 0;
+    crate::ui::modal_manager::ModalManager::toggle(crate::ui::modal_manager::ModalType::Powermenu);
 }
 
 pub fn close() {
-    let mut menu = PowermenuService::write();
-    menu.open = false;
-    menu.selected = 0;
+    PowermenuService::write().selected = 0;
+    crate::ui::modal_manager::ModalManager::close(crate::ui::modal_manager::ModalType::Powermenu);
 }
 
 pub fn select_prev() {
@@ -167,11 +153,8 @@ pub fn execute_action(idx: usize) {
 
 /// Renders the fullscreen centered Powermenu overlay modal.
 pub fn powermenu_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let menu = PowermenuService::read();
-
-    let is_open = menu.open;
-    let motion = crate::ui::animation::panel_motion("powermenu", is_open);
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::Powermenu);
     if !motion.visible {
         return LayerWindow::new()
             .width(1.0)
@@ -182,6 +165,9 @@ pub fn powermenu_overlay() -> LayerWindow {
             .namespace("dotfield-shell-powermenu")
             .child(Rectangle::new().width(Parent).height(Parent));
     }
+
+    let manifest = ConfigService::read().manifest.clone();
+    let menu = PowermenuService::read();
 
     let tokens = crate::ui::tokens::ThemeTokens::from_manifest(&manifest);
 
@@ -357,11 +343,15 @@ pub fn powermenu_overlay() -> LayerWindow {
         })
         .layer(Layer::Overlay)
         .space(Zone::Ignore)
-        .keyboard(if is_open {
-            Keyboard::Exclusive
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::Powermenu,
+            ) {
+                Keyboard::Exclusive
+            } else {
+                Keyboard::None
+            },
+        )
         .visible(motion.visible)
         .namespace("dotfield-shell-powermenu")
         .on_key(|key| match key {
@@ -414,9 +404,11 @@ mod tests {
     #[test]
     fn test_powermenu_toggle_and_navigation() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
-        PowermenuService::write().open = false;
+        close();
         toggle();
-        assert!(PowermenuService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Powermenu
+        ));
         assert_eq!(PowermenuService::read().selected, 0);
 
         select_next();
@@ -429,6 +421,8 @@ mod tests {
         assert_eq!(PowermenuService::read().selected, 4);
 
         close();
-        assert!(!PowermenuService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Powermenu
+        ));
     }
 }

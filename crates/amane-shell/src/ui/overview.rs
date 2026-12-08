@@ -23,14 +23,12 @@ const WORKSPACES: [&str; 5] = [
 ];
 
 pub struct OverviewService {
-    pub open: bool,
     pub selected_window_idx: usize,
 }
 
 impl Service for OverviewService {
     fn new() -> Self {
         Self {
-            open: false,
             selected_window_idx: 0,
         }
     }
@@ -41,31 +39,19 @@ impl Service for OverviewService {
 }
 
 pub fn toggle() {
-    let is_open = {
-        let mut overview = OverviewService::write();
-        overview.open = !overview.open;
-        overview.selected_window_idx = 0;
-        overview.open
-    };
-
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::Overview,
-        );
-    }
+    OverviewService::write().selected_window_idx = 0;
+    crate::ui::modal_manager::ModalManager::toggle(crate::ui::modal_manager::ModalType::Overview);
 }
 
 pub fn close() {
-    let mut overview = OverviewService::write();
-    overview.open = false;
-    overview.selected_window_idx = 0;
+    OverviewService::write().selected_window_idx = 0;
+    crate::ui::modal_manager::ModalManager::close(crate::ui::modal_manager::ModalType::Overview);
 }
 
 pub fn overview_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let overview = OverviewService::read();
-
-    if !overview.open {
+    if !crate::ui::modal_manager::ModalManager::is_open(
+        crate::ui::modal_manager::ModalType::Overview,
+    ) {
         return LayerWindow::new()
             .width(1.0)
             .height(1.0)
@@ -75,6 +61,9 @@ pub fn overview_overlay() -> LayerWindow {
             .namespace("dotfield-shell-overview")
             .child(Rectangle::new().width(Parent).height(Parent));
     }
+
+    let manifest = ConfigService::read().manifest.clone();
+    let overview = OverviewService::read();
 
     let tokens = ThemeTokens::from_manifest(&manifest);
     let font = &tokens.font_family;
@@ -327,10 +316,16 @@ mod tests {
     fn test_overview_toggle() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
         close();
-        assert!(!OverviewService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Overview
+        ));
         toggle();
-        assert!(OverviewService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Overview
+        ));
         close();
-        assert!(!OverviewService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Overview
+        ));
     }
 }

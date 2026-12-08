@@ -25,6 +25,8 @@ require("lazy").setup({
   { import = "plugins" },
 }, lazy_config)
 
+require("profiles").setup()
+
 -- auto-compile base46 cache if missing (guards against fresh clone or wiped cache)
 if not vim.uv.fs_stat(vim.g.base46_cache .. "defaults") then
   pcall(function()

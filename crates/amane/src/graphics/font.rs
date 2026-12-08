@@ -31,6 +31,18 @@ static FALLBACKS: LazyLock<Mutex<HashMap<FallbackKey, Option<FontRef<'static>>>>
 thread_local! {
     // swash keeps its working memory here, so each letter doesn't allocate it again
     static CONTEXT: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
+    // fontconfig setup is expensive; keep one instance per thread instead of re-initializing on every miss
+    static FONTCONFIG: RefCell<Option<Fontconfig>> = const { RefCell::new(None) };
+}
+
+fn with_fontconfig<T>(work: impl FnOnce(&Fontconfig) -> Option<T>) -> Option<T> {
+    FONTCONFIG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Fontconfig::new();
+        }
+        slot.as_ref().and_then(work)
+    })
 }
 
 pub fn set_default(family: &str) {
@@ -67,32 +79,35 @@ pub fn load_weighted(family: Option<&str>, weight: Weight) -> FontRef<'static> {
 }
 
 fn read(family: &str, weight: Weight) -> FontRef<'static> {
-    let fontconfig = Fontconfig::new().expect("failed to start fontconfig");
-
     // regular asks for no style, so plain text finds the same file it always did
     let style = match weight {
         Weight::Regular => None,
         other => Some(other.style()),
     };
 
-    if let Ok(found) = fontconfig.find(family, style) {
-        let index = found.index.unwrap_or(0) as u32;
-        if let Some(font) = open(&found.path.to_string_lossy(), index) {
-            return font;
-        }
-    }
-
-    // Resilient fallback chain if the primary family or file is unparseable
-    for fallback in ["sans-serif", "DejaVu Sans", "Noto Sans"] {
-        if let Ok(found) = fontconfig.find(fallback, style) {
+    with_fontconfig(|fontconfig| {
+        if let Ok(found) = fontconfig.find(family, style) {
             let index = found.index.unwrap_or(0) as u32;
             if let Some(font) = open(&found.path.to_string_lossy(), index) {
-                return font;
+                return Some(font);
             }
         }
-    }
 
-    panic!("failed to load any usable font for family '{family}' or system fallbacks");
+        // Resilient fallback chain if the primary family or file is unparseable
+        for fallback in ["sans-serif", "DejaVu Sans", "Noto Sans"] {
+            if let Ok(found) = fontconfig.find(fallback, style) {
+                let index = found.index.unwrap_or(0) as u32;
+                if let Some(font) = open(&found.path.to_string_lossy(), index) {
+                    return Some(font);
+                }
+            }
+        }
+
+        None
+    })
+    .unwrap_or_else(|| {
+        panic!("failed to load any usable font for family '{family}' or system fallbacks")
+    })
 }
 
 fn open(path: &str, index: u32) -> Option<FontRef<'static>> {
@@ -217,65 +232,65 @@ fn fallback(letter: char, weight: u16) -> Option<FontRef<'static>> {
  * font with it is kept in case no noto font has the letter
  */
 fn find_covering(letter: char, weight: u16) -> Option<FontRef<'static>> {
-    let fontconfig = Fontconfig::new()?;
+    with_fontconfig(|fontconfig| {
+        let mut pattern = Pattern::new(fontconfig).ok()?;
 
-    let mut pattern = Pattern::new(&fontconfig).ok()?;
+        for family in FALLBACK_FAMILIES {
+            let family = std::ffi::CString::new(family).ok()?;
 
-    for family in FALLBACK_FAMILIES {
-        let family = std::ffi::CString::new(family).ok()?;
-
-        pattern.add_string(c"family", &family).ok()?;
-    }
-
-    pattern
-        .add_integer(c"weight", fontconfig_weight(weight))
-        .ok()?;
-
-    let mut charset = CharSet::new(&fontconfig).ok()?;
-
-    charset.add_char(letter).ok()?;
-
-    pattern.add_charset(charset).ok()?;
-
-    let candidates = pattern.sort_fonts(UnicodeCoverage::Trim).ok()?;
-
-    let mut other = None;
-
-    for candidate in candidates.iter() {
-        let Ok(family) = candidate.get_string(c"family") else {
-            continue;
-        };
-
-        let Ok(path) = candidate.filename() else {
-            continue;
-        };
-
-        let index = candidate.face_index().unwrap_or(0) as u32;
-
-        let noto = family.starts_with("Noto");
-
-        // opening a font file is slow, so a second non-noto font isn't tried
-        if !noto && other.is_some() {
-            continue;
+            pattern.add_string(c"family", &family).ok()?;
         }
 
-        let Some(font) = load_file(path, index) else {
-            continue;
-        };
+        pattern
+            .add_integer(c"weight", fontconfig_weight(weight))
+            .ok()?;
 
-        // the fonts with the letter come first, so the first without it ends the search
-        if font.charmap().map(letter) == 0 {
-            break;
+        let mut charset = CharSet::new(fontconfig).ok()?;
+
+        charset.add_char(letter).ok()?;
+
+        pattern.add_charset(charset).ok()?;
+
+        let candidates = pattern.sort_fonts(UnicodeCoverage::Trim).ok()?;
+
+        let mut other = None;
+
+        for candidate in candidates.iter() {
+            let Ok(family) = candidate.get_string(c"family") else {
+                continue;
+            };
+
+            let Ok(path) = candidate.filename() else {
+                continue;
+            };
+
+            let index = candidate.face_index().unwrap_or(0) as u32;
+
+            let noto = family.starts_with("Noto");
+
+            // opening a font file is slow, so a second non-noto font isn't tried
+            if !noto && other.is_some() {
+                continue;
+            }
+
+            let Some(font) = load_file(path, index) else {
+                continue;
+            };
+
+            // the fonts with the letter come first, so the first without it ends the search
+            if font.charmap().map(letter) == 0 {
+                break;
+            }
+
+            if noto {
+                return Some(font);
+            }
+
+            other = Some(font);
         }
 
-        if noto {
-            return Some(font);
-        }
-
-        other = Some(font);
-    }
-
-    other
+        other
+    })
 }
 
 /*

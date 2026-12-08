@@ -1,18 +1,30 @@
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use super::{Argument, Value, convert};
+
+const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /*
  * one connection per bus for the whole program, every service thread shares
  * it; none when the bus could not be reached, and then every call answers
  * with nothing. it is tried once, so a bus that starts later needs a restart
  */
-static SESSION: LazyLock<Option<Connection>> = LazyLock::new(|| Connection::session().ok());
+static SESSION: LazyLock<Option<Connection>> = LazyLock::new(|| {
+    Builder::session()
+        .ok()
+        .and_then(|builder| builder.method_timeout(METHOD_TIMEOUT).build().ok())
+});
 
-static SYSTEM: LazyLock<Option<Connection>> = LazyLock::new(|| Connection::system().ok());
+static SYSTEM: LazyLock<Option<Connection>> = LazyLock::new(|| {
+    Builder::system()
+        .ok()
+        .and_then(|builder| builder.method_timeout(METHOD_TIMEOUT).build().ok())
+});
 
 #[derive(Clone, Copy)]
 pub struct Bus {

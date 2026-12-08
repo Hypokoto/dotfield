@@ -1,7 +1,7 @@
 -- Core Neovim editor options
 local opt = vim.opt
 
--- Appearance & Colors
+-- Appearance & Colors (Minimal UI)
 opt.termguicolors = true
 opt.number = true
 opt.relativenumber = true
@@ -9,7 +9,15 @@ opt.signcolumn = "yes"
 opt.cursorline = true
 opt.showmode = false
 opt.laststatus = 3
+opt.cmdheight = 0
+opt.pumheight = 10
+opt.fillchars = { eob = " ", vert = "│", horiz = "─", fold = " " }
 opt.statusline = "%#StatusLine# %f %m%r%=%#StatusLineNC# %y │ %l:%c │ %p%% "
+
+-- Mouse Ergonomics
+opt.mouse = "a"
+opt.mousemoveevent = true
+opt.mousescroll = "ver:3,hor:6"
 
 -- Indentation & Tabs
 opt.tabstop = 4

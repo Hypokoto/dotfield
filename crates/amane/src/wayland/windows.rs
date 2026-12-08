@@ -1,11 +1,7 @@
 use std::collections::HashSet;
 
-use wayland_client::{
-    Proxy,
-    protocol::{wl_output::WlOutput, wl_surface::WlSurface},
-};
+use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 
-use crate::graphics::Gpu;
 use crate::input::Pointer;
 use crate::{LayerWindow, OutputTarget, Service, changes, frame};
 
@@ -70,9 +66,6 @@ impl WaylandState {
     pub fn add(&mut self, view: View, output: Option<WlOutput>, role: Role) {
         // the gpu draws straight into the surface, so it gets libwayland's own pointers
         let display = self.connection.backend().display_ptr().cast();
-        let surface = role.wl_surface().id().as_ptr().cast();
-
-        let gpu = Gpu::new(display, surface);
 
         let fractional = self.make_fractional(role.wl_surface());
 
@@ -83,8 +76,7 @@ impl WaylandState {
 
             input_region: None,
 
-            width: 0,
-            height: 0,
+            phase: super::surface::WindowPhase::Unconfigured,
 
             scale: 1.0,
 
@@ -97,7 +89,8 @@ impl WaylandState {
             pointer: Pointer::default(),
             on_key: None,
 
-            gpu,
+            display_ptr: display,
+            gpu: None,
 
             fractional,
 
@@ -120,9 +113,13 @@ impl WaylandState {
 
     // a service or handler may have changed what any of the windows shows
     pub fn request_frames(&mut self) {
+        self.materialize_lazy_views(None);
+
         for window in &mut self.windows {
             window.request_frame();
         }
+
+        self.reclaim_hidden_plain_windows();
     }
 
     // input only changes the window it arrived in, besides the services it wrote
@@ -130,6 +127,8 @@ impl WaylandState {
         if let Some(window) = self.window(surface) {
             window.request_frame();
         }
+
+        self.reclaim_hidden_plain_windows();
     }
 
     // only windows that read a service that changed draw again
@@ -140,6 +139,8 @@ impl WaylandState {
             return;
         };
 
+        self.materialize_lazy_views(Some(&changed));
+
         for window in &mut self.windows {
             if window.reads.is_disjoint(&changed) {
                 continue;
@@ -147,6 +148,8 @@ impl WaylandState {
 
             window.request_frame();
         }
+
+        self.reclaim_hidden_plain_windows();
     }
 
     pub fn close(&mut self, surface: &WlSurface) {
@@ -154,45 +157,64 @@ impl WaylandState {
             .windows
             .iter()
             .find(|w| w.role.wl_surface() == surface)
-            .map(|w| (w.view.clone(), w.output.clone()));
+            .map(|w| (w.view.clone(), w.reads.clone()));
 
         self.windows
             .retain(|window| window.role.wl_surface() != surface);
 
         // If a plain layer window was closed by the compositor (e.g. output renegotiation/sleep),
-        // and an active output is still available, recreate the window with circuit-breaker protection
-        if let Some((View::Plain { id, view }, _)) = closed_window {
-            let now = std::time::Instant::now();
-            let should_recreate = match self.recreate_attempts.get_mut(&id) {
-                Some((last_time, failures)) => {
-                    let elapsed = now.duration_since(*last_time);
-                    if elapsed < std::time::Duration::from_millis(1500) {
-                        *failures += 1;
-                        *last_time = now;
-                        if *failures >= 3 {
-                            eprintln!(
-                                "amane: view {id} closed {failures} times rapidly; suppressing recreation loop"
-                            );
-                            false
+        // only recreate it if it is currently visible; otherwise return it to lazy_plain_views.
+        if let Some((View::Plain { id, view }, reads)) = closed_window {
+            let (layer_win, next_reads) = frame::run_view(view, 0, 0, self.scale_factor);
+
+            if !layer_win.visible {
+                self.lazy_plain_views.push(super::LazyPlainView {
+                    id,
+                    view,
+                    reads: if next_reads.is_empty() {
+                        reads
+                    } else {
+                        next_reads
+                    },
+                });
+            } else {
+                let now = std::time::Instant::now();
+                let should_recreate = match self.recreate_attempts.get_mut(&id) {
+                    Some((last_time, failures)) => {
+                        let elapsed = now.duration_since(*last_time);
+                        if elapsed < std::time::Duration::from_millis(1500) {
+                            *failures += 1;
+                            *last_time = now;
+                            if *failures >= 3 {
+                                eprintln!(
+                                    "amane: view {id} closed {failures} times rapidly; suppressing recreation loop"
+                                );
+                                false
+                            } else {
+                                true
+                            }
                         } else {
+                            *failures = 0;
+                            *last_time = now;
                             true
                         }
-                    } else {
-                        *failures = 0;
-                        *last_time = now;
+                    }
+                    None => {
+                        self.recreate_attempts.insert(id, (now, 0));
                         true
                     }
-                }
-                None => {
-                    self.recreate_attempts.insert(id, (now, 0));
-                    true
-                }
-            };
+                };
 
-            if should_recreate {
-                let active_output = self.current_focused_output();
-                if let Some(output) = active_output {
-                    self.open(View::Plain { id, view }, Some(output));
+                if should_recreate {
+                    if let Some(output) = self.current_focused_output() {
+                        self.open(View::Plain { id, view }, Some(output));
+                    } else {
+                        self.lazy_plain_views.push(super::LazyPlainView {
+                            id,
+                            view,
+                            reads: next_reads,
+                        });
+                    }
                 }
             }
         }
@@ -201,7 +223,7 @@ impl WaylandState {
         // A shell daemon with IPC also keeps running.
         if self.windows.is_empty()
             && self.per_monitor.is_empty()
-            && self.plain_views.is_empty()
+            && self.lazy_plain_views.is_empty()
             && !self.has_ipc
         {
             self.running = false;
@@ -212,32 +234,64 @@ impl WaylandState {
         crate::allocator::trim_once();
     }
 
-    /// Ensures that all registered plain layer views (launcher, display config, control center, etc.)
-    /// have an active window surface. Recreates any missing views on the active output.
-    pub fn ensure_plain_windows(&mut self) {
-        // If there are no active outputs (e.g. during monitor power-off, sleep, or DPMS),
-        // do not attempt to create layer surfaces without an output. Niri and other compositors
-        // will immediately reject and close them.
+    fn materialize_lazy_views(&mut self, changed: Option<&HashSet<std::any::TypeId>>) {
         let Some(active) = self.current_focused_output() else {
             return;
         };
 
-        let plain_views = self.plain_views.clone();
-        for (id, plain) in plain_views.into_iter().enumerate() {
-            let already_open = self.windows.iter().any(|w| {
-                if let View::Plain {
-                    id: existing_id, ..
-                } = w.view
-                {
-                    existing_id == id
-                } else {
-                    false
+        let mut to_open = Vec::new();
+        let mut remaining = Vec::with_capacity(self.lazy_plain_views.len());
+
+        for mut lazy in std::mem::take(&mut self.lazy_plain_views) {
+            let should_check = changed.is_none_or(|c| !lazy.reads.is_disjoint(c));
+            if should_check {
+                let (window, reads) = frame::run_view(|| (lazy.view)(), 0, 0, self.scale_factor);
+                lazy.reads = reads;
+                if window.visible {
+                    to_open.push((lazy.id, lazy.view));
+                    continue;
                 }
-            });
-            if !already_open {
-                self.open(View::Plain { id, view: plain }, Some(active.clone()));
+            }
+            remaining.push(lazy);
+        }
+
+        self.lazy_plain_views = remaining;
+
+        for (id, view) in to_open {
+            self.open(View::Plain { id, view }, Some(active.clone()));
+        }
+    }
+
+    fn reclaim_hidden_plain_windows(&mut self) {
+        let mut reclaimed = false;
+        let mut idx = 0;
+        while idx < self.windows.len() {
+            let is_hidden_plain = matches!(self.windows[idx].view, View::Plain { .. })
+                && self.windows[idx].phase.is_hidden();
+            if is_hidden_plain {
+                let window = self.windows.swap_remove(idx);
+                if let View::Plain { id, view } = window.view {
+                    self.lazy_plain_views.push(super::LazyPlainView {
+                        id,
+                        view,
+                        reads: window.reads,
+                    });
+                }
+                reclaimed = true;
+            } else {
+                idx += 1;
             }
         }
+
+        if reclaimed {
+            #[cfg(target_env = "gnu")]
+            crate::allocator::trim_once();
+        }
+    }
+
+    /// Materializes any lazy plain layer views that are currently visible on the active output.
+    pub fn ensure_plain_windows(&mut self) {
+        self.materialize_lazy_views(None);
     }
 
     /// Returns the currently active output for placing overlays:
@@ -246,6 +300,12 @@ impl WaylandState {
     /// 3. The output actively focused by the Wayland compositor via IPC query.
     /// 4. If neither is available, falls back to the first available output.
     pub fn current_focused_output(&self) -> Option<WlOutput> {
+        let mut outputs = self.output.outputs();
+        let first = outputs.next()?;
+        if outputs.next().is_none() {
+            return Some(first);
+        }
+
         // 1. Authoritative compositor query for active/focused monitor
         if let Some(matched) = crate::compositor::focused_output().and_then(|comp_output| {
             self.output.outputs().find(|out| {

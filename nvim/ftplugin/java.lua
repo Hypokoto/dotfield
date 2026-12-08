@@ -1,3 +1,7 @@
+if not require("profiles").is_active("java") then
+  return
+end
+
 local on_attach = require("nvchad.configs.lspconfig").on_attach
 local capabilities = require("nvchad.configs.lspconfig").capabilities
 local jdtls = require("jdtls")

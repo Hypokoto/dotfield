@@ -10,7 +10,6 @@ use crate::config::ConfigService;
 use crate::ui::tokens::{ThemeTokens, radius, spacing, typography};
 
 pub struct CalendarService {
-    pub open: bool,
     pub view_year: i32,
     pub view_month: u32,
     pub selected_day: Option<u32>,
@@ -20,7 +19,6 @@ impl Service for CalendarService {
     fn new() -> Self {
         let now = Local::now();
         Self {
-            open: false,
             view_year: now.year(),
             view_month: now.month(),
             selected_day: Some(now.day()),
@@ -33,41 +31,31 @@ impl Service for CalendarService {
 }
 
 pub fn toggle() {
-    let is_open = {
+    if crate::ui::modal_manager::ModalManager::toggle(crate::ui::modal_manager::ModalType::Calendar)
+    {
         let mut cal = CalendarService::write();
-        cal.open = !cal.open;
-        if cal.open {
-            let now = Local::now();
-            cal.view_year = now.year();
-            cal.view_month = now.month();
-            cal.selected_day = Some(now.day());
-        }
-        cal.open
-    };
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::Calendar,
-        );
+        let now = Local::now();
+        cal.view_year = now.year();
+        cal.view_month = now.month();
+        cal.selected_day = Some(now.day());
     }
 }
 
 pub fn open() {
-    let mut cal = CalendarService::write();
-    cal.open = true;
-    let now = Local::now();
-    cal.view_year = now.year();
-    cal.view_month = now.month();
-    cal.selected_day = Some(now.day());
-    drop(cal);
-
+    {
+        let mut cal = CalendarService::write();
+        let now = Local::now();
+        cal.view_year = now.year();
+        cal.view_month = now.month();
+        cal.selected_day = Some(now.day());
+    }
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::Calendar,
     );
 }
 
 pub fn close() {
-    let mut cal = CalendarService::write();
-    cal.open = false;
+    crate::ui::modal_manager::ModalManager::close(crate::ui::modal_manager::ModalType::Calendar);
 }
 
 pub fn prev_month() {
@@ -102,11 +90,8 @@ pub fn reset_today() {
 
 /// Renders the interactive monthly Calendar drawer overlay.
 pub fn calendar_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let cal = CalendarService::read();
-
-    let is_open = cal.open;
-    let motion = crate::ui::animation::panel_motion("calendar", is_open);
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::Calendar);
     if !motion.visible {
         return LayerWindow::new()
             .width(1.0)
@@ -117,6 +102,9 @@ pub fn calendar_overlay() -> LayerWindow {
             .namespace("dotfield-shell-calendar")
             .child(Rectangle::new().width(Parent).height(Parent));
     }
+
+    let manifest = ConfigService::read().manifest.clone();
+    let cal = CalendarService::read();
 
     let tokens = ThemeTokens::from_manifest(&manifest);
 
@@ -415,11 +403,15 @@ pub fn calendar_overlay() -> LayerWindow {
         })
         .layer(Layer::Overlay)
         .space(Zone::Ignore)
-        .keyboard(if is_open {
-            Keyboard::OnDemand
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::Calendar,
+            ) {
+                Keyboard::OnDemand
+            } else {
+                Keyboard::None
+            },
+        )
         .input_region(crate::ui::components::bar_connected_input_region(
             330.0, 360.0, is_top_bar,
         ))
@@ -479,7 +471,6 @@ mod tests {
     #[test]
     fn test_calendar_service_defaults() {
         let cal = CalendarService::new();
-        assert!(!cal.open);
         assert!(cal.view_year >= 2026);
         assert!(cal.view_month >= 1 && cal.view_month <= 12);
         assert!(cal.selected_day.is_some());
@@ -488,9 +479,11 @@ mod tests {
     #[test]
     fn test_calendar_navigation() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
-        CalendarService::write().open = false;
+        close();
         toggle();
-        assert!(CalendarService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Calendar
+        ));
 
         let initial_month = CalendarService::read().view_month;
         next_month();
@@ -505,7 +498,9 @@ mod tests {
         assert_eq!(CalendarService::read().view_month, initial_month);
 
         close();
-        assert!(!CalendarService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::Calendar
+        ));
     }
 
     #[test]

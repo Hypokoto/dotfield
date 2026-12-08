@@ -4,9 +4,20 @@ use std::time::Instant;
 
 // AMANE_FRAMES=1 prints a line for every drawn frame, to find where frame time goes
 static ENABLED: LazyLock<bool> = LazyLock::new(|| env::var_os("AMANE_FRAMES").is_some());
+static STARTUP_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| *ENABLED || env::var_os("AMANE_STARTUP").is_some());
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub fn enabled() -> bool {
     *ENABLED
+}
+
+pub fn startup(label: &str) {
+    // Initialize PROCESS_START on first call even if logging is disabled so later calls are accurate.
+    let elapsed = PROCESS_START.elapsed().as_secs_f32() * 1000.0;
+    if *STARTUP_ENABLED {
+        eprintln!("startup {label} +{elapsed:.1}ms");
+    }
 }
 
 // when a frame's steps finished, from the redraw starting to the gpu taking the frame

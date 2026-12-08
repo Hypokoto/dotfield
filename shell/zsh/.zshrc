@@ -537,6 +537,25 @@ fi
 [[ -f "$HOME/.config/dotfield/themes/starship.toml" ]] && export STARSHIP_CONFIG="$HOME/.config/dotfield/themes/starship.toml"
 [[ -f "$HOME/.config/dotfield/themes/imv.conf" ]] && export imv_config="$HOME/.config/dotfield/themes/imv.conf"
 
+# Neovim Language Profile launcher (e.g. `nvp rust,python file.rs`)
+nvp() {
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: nvp <profile[,profile...]> [nvim args...]"
+        echo "Profiles: python, rust, c, cpp, java"
+        return 0
+    fi
+    local profile="$1"
+    shift
+    NVIM_PROFILE="$profile" nvim "$@"
+}
+if (( $+functions[compdef] )); then
+    _nvp_complete() {
+        local -a profiles=(python rust c cpp java)
+        _describe 'profile' profiles
+    }
+    compdef _nvp_complete nvp
+fi
+
 ### 13. Self-Compiling Optimization
 # Background-compile .zshrc if modified for instant bytecode loading
 if [[ ! -s "${ZDOTDIR:-$HOME}/.zshrc.zwc" || "${ZDOTDIR:-$HOME}/.zshrc" -nt "${ZDOTDIR:-$HOME}/.zshrc.zwc" ]]; then

@@ -73,7 +73,6 @@ pub static PRESETS: &[DisplayPreset] = &[
 ];
 
 pub struct DisplayConfigService {
-    pub open: bool,
     pub selected: usize,
     pub hover_index: Option<usize>,
     pub status_message: Option<String>,
@@ -82,7 +81,6 @@ pub struct DisplayConfigService {
 impl Service for DisplayConfigService {
     fn new() -> Self {
         Self {
-            open: false,
             selected: 0,
             hover_index: None,
             status_message: None,
@@ -95,38 +93,38 @@ impl Service for DisplayConfigService {
 }
 
 pub fn toggle() {
-    let is_open = {
+    {
         let mut svc = DisplayConfigService::write();
-        svc.open = !svc.open;
         svc.selected = 0;
         svc.hover_index = None;
         svc.status_message = None;
-        svc.open
-    };
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::DisplayConfig,
-        );
     }
+    crate::ui::modal_manager::ModalManager::toggle(
+        crate::ui::modal_manager::ModalType::DisplayConfig,
+    );
 }
 
 pub fn open() {
+    {
+        let mut svc = DisplayConfigService::write();
+        svc.selected = 0;
+        svc.hover_index = None;
+        svc.status_message = None;
+    }
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::DisplayConfig,
     );
-
-    let mut svc = DisplayConfigService::write();
-    svc.open = true;
-    svc.selected = 0;
-    svc.hover_index = None;
-    svc.status_message = None;
 }
 
 pub fn close() {
-    let mut svc = DisplayConfigService::write();
-    svc.open = false;
-    svc.hover_index = None;
-    svc.status_message = None;
+    {
+        let mut svc = DisplayConfigService::write();
+        svc.hover_index = None;
+        svc.status_message = None;
+    }
+    crate::ui::modal_manager::ModalManager::close(
+        crate::ui::modal_manager::ModalType::DisplayConfig,
+    );
 }
 
 fn get_external_display() -> Option<String> {
@@ -441,11 +439,8 @@ pub fn apply_preset(index: usize) {
 }
 
 pub fn display_config_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let svc = DisplayConfigService::read();
-
-    let is_open = svc.open;
-    let motion = crate::ui::animation::panel_motion("display_config", is_open);
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::DisplayConfig);
     if !motion.visible {
         return LayerWindow::new()
             .width(1.0)
@@ -457,6 +452,8 @@ pub fn display_config_overlay() -> LayerWindow {
             .child(Rectangle::new().width(Parent).height(Parent));
     }
 
+    let manifest = ConfigService::read().manifest.clone();
+    let svc = DisplayConfigService::read();
     let selected_idx = svc.selected;
     let hover_idx = svc.hover_index;
 
@@ -551,11 +548,15 @@ pub fn display_config_overlay() -> LayerWindow {
             right: 0,
         })
         .layer(Layer::Overlay)
-        .keyboard(if is_open {
-            Keyboard::OnDemand
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::DisplayConfig,
+            ) {
+                Keyboard::OnDemand
+            } else {
+                Keyboard::None
+            },
+        )
         .on_key(move |key| {
             handle_key(key, total_presets);
         })
@@ -604,7 +605,6 @@ mod tests {
     #[test]
     fn test_display_service_default() {
         let svc = DisplayConfigService::new();
-        assert!(!svc.open);
         assert_eq!(svc.selected, 0);
     }
 
@@ -612,12 +612,18 @@ mod tests {
     fn test_display_toggle_and_close() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
         close();
-        assert!(!DisplayConfigService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::DisplayConfig
+        ));
 
         toggle();
-        assert!(DisplayConfigService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::DisplayConfig
+        ));
 
         close();
-        assert!(!DisplayConfigService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::DisplayConfig
+        ));
     }
 }

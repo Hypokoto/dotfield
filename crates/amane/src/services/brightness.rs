@@ -25,6 +25,10 @@ pub struct Brightness {
  * backlight file; half a second keeps brightness keys feeling live
  */
 impl Service for Brightness {
+    fn initial() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn new() -> Self {
         let mut brightness = Self {
             path: find(),

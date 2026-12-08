@@ -22,7 +22,10 @@ pub fn find<S: Service>() -> &'static RwLock<S> {
     }
 
     // A constructor can read other services, so run it without holding the store mutex.
-    let value = S::new();
+    let (value, needs_hydrate) = match S::initial() {
+        Some(initial) => (initial, true),
+        None => (S::new(), false),
+    };
     let mut services = SERVICES.lock().unwrap_or_else(PoisonError::into_inner);
     // Another thread may have initialized this type while its constructor was running.
     if let Some(service) = services.get(&id) {
@@ -39,7 +42,7 @@ pub fn find<S: Service>() -> &'static RwLock<S> {
     drop(services);
 
     // stored first, so the thread's own reads and writes find this same service
-    thread::spawn(keep_listening::<S>);
+    thread::spawn(move || keep_listening::<S>(needs_hydrate));
 
     service
 }
@@ -51,8 +54,16 @@ const RESTART_DELAY: Duration = Duration::from_secs(5);
  * a listen that panics, like on a bus that went away, starts again after a
  * pause instead of leaving the service frozen; one that returns is done
  */
-fn keep_listening<S: Service>() {
-    while panic::catch_unwind(S::listen).is_err() {
+fn keep_listening<S: Service>(mut needs_hydrate: bool) {
+    while panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        if needs_hydrate {
+            needs_hydrate = false;
+            S::hydrate();
+        }
+        S::listen();
+    }))
+    .is_err()
+    {
         eprintln!(
             "amane: {} stopped, starting it again",
             any::type_name::<S>()

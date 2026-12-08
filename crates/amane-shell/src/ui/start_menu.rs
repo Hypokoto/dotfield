@@ -33,9 +33,30 @@ pub enum StartMenuViewMode {
     AllApps,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartMenuMode {
+    #[default]
+    Apps,
+    Terminal,
+    Actions,
+}
+
+impl StartMenuMode {
+    pub fn from_input(raw: &str) -> (Self, &str) {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            (Self::Terminal, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('>') {
+            (Self::Actions, rest.trim())
+        } else {
+            (Self::Apps, trimmed)
+        }
+    }
+}
+
 pub struct StartMenuService {
-    pub open: bool,
     pub query: String,
+    pub mode: StartMenuMode,
     pub selected: usize,
     pub scroll_row: usize,
     pub view_mode: StartMenuViewMode,
@@ -45,8 +66,8 @@ pub struct StartMenuService {
 impl Service for StartMenuService {
     fn new() -> Self {
         Self {
-            open: false,
             query: String::new(),
+            mode: StartMenuMode::Apps,
             selected: 0,
             scroll_row: 0,
             view_mode: StartMenuViewMode::Pinned,
@@ -130,49 +151,49 @@ pub fn toggle_pin_app(app_name: &str) {
 }
 
 pub fn toggle() {
-    let is_open = {
+    {
         let mut menu = StartMenuService::write();
-        menu.open = !menu.open;
         menu.query.clear();
+        menu.mode = StartMenuMode::Apps;
         menu.selected = 0;
         menu.scroll_row = 0;
         menu.view_mode = StartMenuViewMode::Pinned;
         TextInput::set_text("start-menu-search", "");
-        menu.open
-    };
-
-    if is_open {
-        crate::ui::modal_manager::ModalManager::open_exclusive(
-            crate::ui::modal_manager::ModalType::StartMenu,
-        );
     }
+
+    crate::ui::modal_manager::ModalManager::toggle(crate::ui::modal_manager::ModalType::StartMenu);
 }
 
 pub fn close() {
-    let mut menu = StartMenuService::write();
-    menu.open = false;
-    menu.query.clear();
-    menu.selected = 0;
-    menu.scroll_row = 0;
+    {
+        let mut menu = StartMenuService::write();
+        menu.query.clear();
+        menu.mode = StartMenuMode::Apps;
+        menu.selected = 0;
+        menu.scroll_row = 0;
+    }
+    crate::ui::modal_manager::ModalManager::close(crate::ui::modal_manager::ModalType::StartMenu);
 }
 
 /// Open Start Menu prefilled with a query (e.g., for terminal command or action execution)
 pub fn open_with_query(initial_query: &str) {
-    let mut menu = StartMenuService::write();
-    menu.open = true;
-    menu.query = initial_query.to_string();
-    menu.selected = 0;
-    menu.scroll_row = 0;
-    menu.view_mode = StartMenuViewMode::Pinned;
-    TextInput::set_text("start-menu-search", initial_query);
-    drop(menu);
+    let (mode, _) = StartMenuMode::from_input(initial_query);
+    {
+        let mut menu = StartMenuService::write();
+        menu.query = initial_query.to_string();
+        menu.mode = mode;
+        menu.selected = 0;
+        menu.scroll_row = 0;
+        menu.view_mode = StartMenuViewMode::Pinned;
+        TextInput::set_text("start-menu-search", initial_query);
+    }
 
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::StartMenu,
     );
 }
 
-/// Open Start Menu in Terminal Command Mode (": ")
+/// Open Start Menu in Terminal Command Mode
 pub fn open_terminal_mode() {
     open_with_query(": ");
 }
@@ -292,81 +313,83 @@ pub fn execute_shell_action(id: &str) {
 
 pub fn handle_enter_submission() {
     let menu = StartMenuService::read();
-    let query = menu.query.trim().to_string();
+    let (mode, query_body) = StartMenuMode::from_input(&menu.query);
+    let query_body = query_body.to_string();
 
-    if query.starts_with(':') {
-        let cmd = query.trim_start_matches(':').trim().to_string();
-        if !cmd.is_empty() {
-            let _ = std::process::Command::new("ghostty")
-                .arg("-e")
-                .arg("sh")
-                .arg("-c")
-                .arg(format!("{}; exec $SHELL", cmd))
-                .spawn();
+    match mode {
+        StartMenuMode::Terminal => {
+            if !query_body.is_empty() {
+                let _ = std::process::Command::new("ghostty")
+                    .arg("-e")
+                    .arg("sh")
+                    .arg("-c")
+                    .arg(format!("{query_body}; exec $SHELL"))
+                    .spawn();
+            }
+            drop(menu);
+            close();
         }
-        drop(menu);
-        close();
-    } else if query.starts_with('>') {
-        let action_query = query.trim_start_matches('>').trim().to_lowercase();
-        let actions = get_shell_actions();
-        let filtered: Vec<_> = actions
-            .into_iter()
-            .filter(|a| {
-                action_query.is_empty()
-                    || a.id.contains(&action_query)
-                    || a.title.to_lowercase().contains(&action_query)
-            })
-            .collect();
-        if let Some(act) = filtered.get(menu.selected) {
-            execute_shell_action(act.id);
+        StartMenuMode::Actions => {
+            let action_query = query_body.to_lowercase();
+            let actions = get_shell_actions();
+            let filtered: Vec<_> = actions
+                .into_iter()
+                .filter(|a| {
+                    action_query.is_empty()
+                        || a.id.contains(&action_query)
+                        || a.title.to_lowercase().contains(&action_query)
+                })
+                .collect();
+            if let Some(act) = filtered.get(menu.selected) {
+                execute_shell_action(act.id);
+            }
+            drop(menu);
+            close();
         }
-        drop(menu);
-        close();
-    } else {
-        let apps = Apps::read();
-        let query_lower = query.to_lowercase();
-        let is_pinned_view = query_lower.is_empty() && menu.view_mode == StartMenuViewMode::Pinned;
-        let target_app: Option<DesktopApp> = if is_pinned_view {
-            let mut pinned_list = Vec::new();
-            for pin_name in &menu.pinned_apps {
-                if let Some(app) = apps
+        StartMenuMode::Apps => {
+            let apps = Apps::read();
+            let query_lower = query_body.to_lowercase();
+            let is_pinned_view =
+                query_lower.is_empty() && menu.view_mode == StartMenuViewMode::Pinned;
+            let target_app: Option<DesktopApp> = if is_pinned_view {
+                let mut pinned_list = Vec::new();
+                for pin_name in &menu.pinned_apps {
+                    if let Some(app) = apps
+                        .list()
+                        .iter()
+                        .find(|a| a.name().eq_ignore_ascii_case(pin_name))
+                    {
+                        pinned_list.push(app.clone());
+                    }
+                }
+                pinned_list.get(menu.selected).cloned()
+            } else {
+                let matched: Vec<DesktopApp> = apps
                     .list()
                     .iter()
-                    .find(|a| a.name().eq_ignore_ascii_case(pin_name))
-                {
-                    pinned_list.push(app.clone());
-                }
-            }
-            pinned_list.get(menu.selected).cloned()
-        } else {
-            let matched: Vec<DesktopApp> = apps
-                .list()
-                .iter()
-                .filter(|&a| {
-                    query_lower.is_empty()
-                        || a.name().to_lowercase().contains(&query_lower)
-                        || a.description()
-                            .is_some_and(|d| d.to_lowercase().contains(&query_lower))
-                })
-                .cloned()
-                .collect();
-            matched.get(menu.selected).cloned()
-        };
+                    .filter(|&a| {
+                        query_lower.is_empty()
+                            || a.name().to_lowercase().contains(&query_lower)
+                            || a.description()
+                                .is_some_and(|d| d.to_lowercase().contains(&query_lower))
+                    })
+                    .cloned()
+                    .collect();
+                matched.get(menu.selected).cloned()
+            };
 
-        if let Some(target) = target_app {
-            target.launch();
+            if let Some(target) = target_app {
+                target.launch();
+            }
+            drop(menu);
+            close();
         }
-        drop(menu);
-        close();
     }
 }
 
 pub fn start_menu_overlay() -> LayerWindow {
-    let manifest = ConfigService::read().manifest.clone();
-    let menu = StartMenuService::read();
-
-    let is_open = menu.open;
-    let motion = crate::ui::animation::panel_motion("start_menu", is_open);
+    let motion =
+        crate::ui::modal_manager::modal_motion(crate::ui::modal_manager::ModalType::StartMenu);
     if !motion.visible {
         return LayerWindow::new()
             .width(1.0)
@@ -378,18 +401,27 @@ pub fn start_menu_overlay() -> LayerWindow {
             .child(Rectangle::new().width(Parent).height(Parent));
     }
 
+    let manifest = ConfigService::read().manifest.clone();
+    let menu = StartMenuService::read();
     let tokens = ThemeTokens::from_manifest(&manifest);
     let font = &tokens.font_family;
 
-    // 1. Search Bar with instant focus
-    let search_input = TextInput::new("start-menu-search")
+    // 1. Search Bar with instant focus (only while StartMenu is open, not during close animation)
+    let mut search_input = TextInput::new("start-menu-search")
         .size(typography::BODY)
         .color(tokens.text_primary)
-        .placeholder("Search apps, ': <cmd>' for exec, '> <action>' for HUD...")
-        .focused()
+        .placeholder("Search apps, ': <cmd>' for exec, '> <action>' for HUD...");
+    if crate::ui::modal_manager::ModalManager::is_open(
+        crate::ui::modal_manager::ModalType::StartMenu,
+    ) {
+        search_input = search_input.focused();
+    }
+    let search_input = search_input
         .on_change(|text| {
+            let (mode, _) = StartMenuMode::from_input(&text);
             let mut menu = StartMenuService::write();
             menu.query = text;
+            menu.mode = mode;
             menu.selected = 0;
             menu.scroll_row = 0;
         })
@@ -436,8 +468,8 @@ pub fn start_menu_overlay() -> LayerWindow {
 
     let query_raw = menu.query.trim();
     let query_lower = query_raw.to_lowercase();
-    let is_cmd_mode = query_raw.starts_with(':');
-    let is_action_mode = query_raw.starts_with('>');
+    let is_cmd_mode = menu.mode == StartMenuMode::Terminal;
+    let is_action_mode = menu.mode == StartMenuMode::Actions;
 
     // 2. Apps Content Resolution
     let apps = Apps::read();
@@ -1449,11 +1481,15 @@ pub fn start_menu_overlay() -> LayerWindow {
         .target_output(OutputTarget::Active)
         .namespace("dotfield-shell-start-menu")
         .space(Zone::Ignore)
-        .keyboard(if is_open {
-            Keyboard::Exclusive
-        } else {
-            Keyboard::None
-        })
+        .keyboard(
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::StartMenu,
+            ) {
+                Keyboard::Exclusive
+            } else {
+                Keyboard::None
+            },
+        )
         .input_region(crate::ui::components::bar_connected_input_region(
             640.0,
             panel_height,
@@ -1465,13 +1501,15 @@ pub fn start_menu_overlay() -> LayerWindow {
                 let mut menu = StartMenuService::write();
                 if !menu.query.is_empty() {
                     menu.query.clear();
+                    menu.mode = StartMenuMode::Apps;
                     TextInput::set_text("start-menu-search", "");
                 } else if menu.view_mode == StartMenuViewMode::AllApps {
                     menu.view_mode = StartMenuViewMode::Pinned;
                     menu.selected = 0;
                     menu.scroll_row = 0;
                 } else {
-                    menu.open = false;
+                    drop(menu);
+                    close();
                 }
             }
             Key::Enter => {
@@ -1760,11 +1798,33 @@ mod tests {
     fn test_start_menu_toggle() {
         let _lock = crate::ui::TEST_UI_MUTEX.lock().unwrap();
         close();
-        assert!(!StartMenuService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::StartMenu
+        ));
         toggle();
-        assert!(StartMenuService::read().open);
+        assert!(crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::StartMenu
+        ));
         close();
-        assert!(!StartMenuService::read().open);
+        assert!(!crate::ui::modal_manager::ModalManager::is_open(
+            crate::ui::modal_manager::ModalType::StartMenu
+        ));
+    }
+
+    #[test]
+    fn test_start_menu_mode_from_input() {
+        assert_eq!(
+            StartMenuMode::from_input("firefox"),
+            (StartMenuMode::Apps, "firefox")
+        );
+        assert_eq!(
+            StartMenuMode::from_input(": ls -la"),
+            (StartMenuMode::Terminal, "ls -la")
+        );
+        assert_eq!(
+            StartMenuMode::from_input("> lock"),
+            (StartMenuMode::Actions, "lock")
+        );
     }
 
     #[test]

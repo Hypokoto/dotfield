@@ -840,7 +840,10 @@ fn telemetry_worker_loop() {
         };
 
         if changed
-            || (pushed_history && crate::ui::control_center::ControlCenterService::read().is_open())
+            || (pushed_history
+                && crate::ui::modal_manager::ModalManager::is_open(
+                    crate::ui::modal_manager::ModalType::ControlCenter,
+                ))
         {
             TELEMETRY_STATE.store(Arc::new(snapshot));
             TelemetrySignal::write();

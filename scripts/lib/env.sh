@@ -137,7 +137,10 @@ wake_suspended_drm() {
     local dev_root="${DOTFIELD_DEV_ROOT:-/dev}"
     local wait_secs="${DOTFIELD_DRM_WAKE_WAIT:-0.3}"
     local woke=0
-    local card_dir card status_file status node render_dir render_node
+    local -a held_fds=()
+    local -a woke_cards=()
+    local -a status_files=()
+    local card_dir card status_file status node render_dir render_node fd conn_status
 
     for card_dir in "${sysfs_root}/class/drm"/card[0-9]*; do
         [[ -d "${card_dir}" ]] || continue
@@ -150,8 +153,10 @@ wake_suspended_drm() {
         [[ "${status}" == "suspended" ]] || continue
 
         node="${dev_root}/dri/${card}"
-        if [[ -r "${node}" ]] && exec 3< "${node}" 2>/dev/null; then
-            exec 3<&-
+        if [[ -r "${node}" ]] && exec {fd}< "${node}" 2>/dev/null; then
+            held_fds+=("${fd}")
+            woke_cards+=("${card}")
+            status_files+=("${status_file}")
             woke=1
             continue
         fi
@@ -159,8 +164,10 @@ wake_suspended_drm() {
         for render_dir in "${card_dir}/device/drm"/renderD*; do
             [[ -d "${render_dir}" ]] || continue
             render_node="${dev_root}/dri/$(basename "${render_dir}")"
-            if [[ -r "${render_node}" ]] && exec 3< "${render_node}" 2>/dev/null; then
-                exec 3<&-
+            if [[ -r "${render_node}" ]] && exec {fd}< "${render_node}" 2>/dev/null; then
+                held_fds+=("${fd}")
+                woke_cards+=("${card}")
+                status_files+=("${status_file}")
                 woke=1
                 break
             fi
@@ -168,7 +175,29 @@ wake_suspended_drm() {
     done
 
     if [[ "${woke}" -eq 1 && "${wait_secs}" != "0" ]]; then
+        local attempt=0 still_suspended=0
+        while [[ "${attempt}" -lt 16 ]]; do
+            still_suspended=0
+            for status_file in "${status_files[@]}"; do
+                if [[ -r "${status_file}" ]] && [[ "$(<"${status_file}")" == "suspended" ]]; then
+                    still_suspended=1
+                    break
+                fi
+            done
+            [[ "${still_suspended}" -eq 0 ]] && break
+            sleep 0.05
+            attempt=$((attempt + 1))
+        done
+        for card in "${woke_cards[@]}"; do
+            for conn_status in "${sysfs_root}/class/drm/${card}"-*/status; do
+                [[ -r "${conn_status}" ]] && : < "${conn_status}" 2>/dev/null || true
+            done
+        done
         sleep "${wait_secs}"
     fi
+
+    for fd in "${held_fds[@]}"; do
+        exec {fd}<&- 2>/dev/null || true
+    done
     return 0
 }

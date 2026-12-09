@@ -495,10 +495,13 @@ command_not_found_handler() {
 if [[ -r /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
     source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
     export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=#71827E" # Obsidian Mint Steel
-    export ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+    export ZSH_AUTOSUGGEST_STRATEGY=(match_prev_cmd history completion)
+    export ZSH_AUTOSUGGEST_USE_ASYNC=1
     export ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=50
     bindkey '^ ' autosuggest-accept
     bindkey '^F' autosuggest-accept
+    bindkey -M viins '^[f' forward-word
+    bindkey -M viins '^[[1;5C' forward-word
 fi
 
 # Real-time semantic syntax highlighting (Nushell-style token & flag coloring)
@@ -532,8 +535,9 @@ if [[ -d "$HOME/.bun" ]]; then
     [[ -s "$HOME/.bun/_bun" ]] && source "$HOME/.bun/_bun"
 fi
 
-### 12. Amane Settings Live Theme Sync
+### 12. Amane Settings Live Theme Sync & Offline AI Layer
 [[ -f "$HOME/.config/zsh/dotfield-theme.zsh" ]] && source "$HOME/.config/zsh/dotfield-theme.zsh"
+[[ -f "$HOME/.config/zsh/ai.zsh" ]] && source "$HOME/.config/zsh/ai.zsh"
 [[ -f "$HOME/.config/dotfield/themes/starship.toml" ]] && export STARSHIP_CONFIG="$HOME/.config/dotfield/themes/starship.toml"
 [[ -f "$HOME/.config/dotfield/themes/imv.conf" ]] && export imv_config="$HOME/.config/dotfield/themes/imv.conf"
 

@@ -135,18 +135,70 @@ fn find_suspended_drm_nodes(drm_class_dir: &Path, dev_dri_dir: &Path) -> Vec<Vec
     groups
 }
 
-fn wake_suspended_drm_devices() -> bool {
+fn wake_suspended_drm_devices() -> (Vec<std::fs::File>, Vec<PathBuf>) {
     let groups = find_suspended_drm_nodes(Path::new("/sys/class/drm"), Path::new("/dev/dri"));
-    let mut woke = false;
+    let mut held_fds = Vec::new();
+    let mut status_paths = Vec::new();
     for candidates in groups {
-        for node in candidates {
-            if std::fs::File::open(&node).is_ok() {
-                woke = true;
+        let mut opened = false;
+        for node in &candidates {
+            if let Ok(file) = std::fs::File::open(node) {
+                held_fds.push(file);
+                opened = true;
                 break;
             }
         }
+        if opened
+            && let Some(card_name) = candidates
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        {
+            status_paths.push(
+                Path::new("/sys/class/drm")
+                    .join(card_name)
+                    .join("device/power/runtime_status"),
+            );
+        }
     }
-    woke
+    (held_fds, status_paths)
+}
+
+fn trigger_drm_connector_reads() {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.contains('-')
+        {
+            let _ = std::fs::read_to_string(path.join("status"));
+        }
+    }
+}
+
+fn probe_suspended_drm_and_wait() -> bool {
+    let (_held_fds, status_paths) = wake_suspended_drm_devices();
+    if _held_fds.is_empty() {
+        return false;
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < deadline {
+        let any_suspended = status_paths.iter().any(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim() == "suspended")
+                .unwrap_or(false)
+        });
+        if !any_suspended {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    trigger_drm_connector_reads();
+    std::thread::sleep(Duration::from_millis(200));
+    true
 }
 
 fn spawn_drm_wake_probe() {
@@ -166,8 +218,7 @@ fn spawn_drm_wake_probe() {
         }
         let _guard = ClearOnDrop;
 
-        if wake_suspended_drm_devices() {
-            std::thread::sleep(Duration::from_millis(300));
+        if probe_suspended_drm_and_wait() {
             let (_, externals, _) = collect_outputs();
             let msg = if externals.is_empty() {
                 "Probed external GPU · No external monitor detected".to_string()
@@ -427,9 +478,11 @@ pub fn apply_preset(index: usize) {
         Ok(actions) => actions,
         Err(reason) => {
             if reason == "No external display connected"
-                && (wake_suspended_drm_devices() || DRM_WAKE_IN_FLIGHT.load(Ordering::Acquire))
+                && (probe_suspended_drm_and_wait() || DRM_WAKE_IN_FLIGHT.load(Ordering::Acquire))
             {
-                std::thread::sleep(Duration::from_millis(350));
+                if DRM_WAKE_IN_FLIGHT.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
                 (internal, externals, internal_width) = collect_outputs();
                 match plan_preset_actions(preset.id, &internal, &externals, internal_width) {
                     Ok(actions) => actions,

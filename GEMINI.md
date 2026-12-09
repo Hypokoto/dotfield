@@ -66,9 +66,8 @@ dotfield/
 ├── osd/                    # On-screen display configs (SwayOSD / Avizo)
 ├── systemd/                # User systemd service templates (amane.service)
 │   └── user/
-├── security/               # Hardening rules (Firejail, AppArmor, Flatpak, NFTables)
-│   ├── apparmour/
-│   ├── firejail/
+├── security/               # Hardening rules (AppArmor, Flatpak, NFTables; bwrap in scripts/sandbox-browser.sh)
+│   ├── apparmor/
 │   ├── flatpak/
 │   └── nft/
 ├── network/                # Network stability & kernel wireless configs

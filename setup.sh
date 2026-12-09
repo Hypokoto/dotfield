@@ -869,21 +869,36 @@ step "Deploying helper scripts to ~/.config/dotfield/scripts..."
 SCRIPTS_DEST="${HOME}/.config/dotfield/scripts"
 if [[ "${DRY_RUN}" == true ]]; then
     info "[dry-run] mkdir -p ${SCRIPTS_DEST}/lib ${PREFIX}"
-    info "[dry-run] install -m 0755 scripts/*.sh ${SCRIPTS_DEST}/"
-    info "[dry-run] install -m 0755 scripts/lib/*.sh ${SCRIPTS_DEST}/lib/"
+    if [[ "${USE_SYMLINKS}" == true ]]; then
+        info "[dry-run] ln -sfn scripts/*.sh ${SCRIPTS_DEST}/"
+        info "[dry-run] ln -sfn scripts/lib/*.sh ${SCRIPTS_DEST}/lib/"
+    else
+        info "[dry-run] install -m 0755 scripts/*.sh ${SCRIPTS_DEST}/"
+        info "[dry-run] install -m 0755 scripts/lib/*.sh ${SCRIPTS_DEST}/lib/"
+    fi
     info "[dry-run] ln -sf ${SCRIPTS_DEST}/* ${PREFIX}/"
 else
     mkdir -p "${PREFIX}"
     mkdir -p "${SCRIPTS_DEST}/lib"
+    deploy_script() {
+        local src_file="$1"
+        local dest_file="$2"
+        if [[ "${USE_SYMLINKS}" == true ]]; then
+            chmod 0755 "${src_file}" 2>/dev/null || true
+            ln -sfn "${src_file}" "${dest_file}"
+        else
+            install -m 0755 "${src_file}" "${dest_file}"
+        fi
+    }
     for s in "${SCRIPT_DIR}/scripts"/*.sh "${SCRIPT_DIR}/scripts/fw-open"; do
         if [[ -f "${s}" ]]; then
-            install -m 0755 "${s}" "${SCRIPTS_DEST}/$(basename "${s}")"
+            deploy_script "${s}" "${SCRIPTS_DEST}/$(basename "${s}")"
         fi
     done
     if [[ -d "${SCRIPT_DIR}/scripts/lib" ]]; then
         for lib in "${SCRIPT_DIR}/scripts/lib"/*.sh; do
             if [[ -f "${lib}" ]]; then
-                install -m 0755 "${lib}" "${SCRIPTS_DEST}/lib/$(basename "${lib}")"
+                deploy_script "${lib}" "${SCRIPTS_DEST}/lib/$(basename "${lib}")"
             fi
         done
     fi
@@ -910,6 +925,8 @@ else
     link_helper "${SCRIPTS_DEST}/scratchpad.sh" "${PREFIX}/dotfield-scratchpad"
     link_helper "${SCRIPTS_DEST}/session-manager.sh" "${PREFIX}/dotfield-session"
     link_helper "${SCRIPTS_DEST}/niri-nav.sh" "${PREFIX}/dotfield-niri-nav"
+    link_helper "${SCRIPTS_DEST}/kill-top-ram.sh" "${PREFIX}/dotfield-kill-ram"
+    link_helper "${SCRIPTS_DEST}/network-doctor.sh" "${PREFIX}/dotfield-network-doctor"
     link_helper "${SCRIPTS_DEST}/fw-open" "${PREFIX}/fw-open"
     success "Helper scripts deployed to ${SCRIPTS_DEST}"
 fi
@@ -1045,6 +1062,22 @@ if [[ "${DRY_RUN}" != true ]]; then
     for theme_file in foot.ini fuzzel.ini kitty.conf ghostty.conf ghostty-gtk.css mako.conf mpv.conf starship.toml yazi.toml imv.conf cava btop.theme zellij.kdl niri.kdl; do
         [[ -e "${HOME}/.config/dotfield/themes/${theme_file}" ]] || : > "${HOME}/.config/dotfield/themes/${theme_file}"
     done
+    if [[ ! -e "${HOME}/.config/dotfield/kill-protected.list" ]]; then
+        cat > "${HOME}/.config/dotfield/kill-protected.list" <<'EOF'
+# Dotfield Kill Switch protected process names (/proc/<pid>/comm, one per line)
+# Prevents Mod+Shift+Backspace from terminating active terminals, editors, or agents.
+agy
+ghostty
+foot
+kitty
+alacritty
+wezterm-gui
+nvim
+vim
+tmux
+zellij
+EOF
+    fi
 fi
 ensure_config_link_or_dir "${SCRIPT_DIR}/nvim" "${HOME}/.config/nvim"
 ensure_config_link_or_dir "${SCRIPT_DIR}/multiplexer/tmux" "${HOME}/.config/tmux"
@@ -1054,6 +1087,8 @@ ensure_config_link_or_dir "${SCRIPT_DIR}/fastfetch" "${HOME}/.config/fastfetch"
 ensure_config_link_or_dir "${SCRIPT_DIR}/shell/starship/starship.toml" "${HOME}/.config/starship.toml"
 ensure_config_link_or_dir "${SCRIPT_DIR}/shell/zsh/.zshrc" "${HOME}/.zshrc"
 ensure_config_link_or_dir "${SCRIPT_DIR}/shell/zsh/dotfield-theme.zsh" "${HOME}/.config/zsh/dotfield-theme.zsh"
+ensure_config_link_or_dir "${SCRIPT_DIR}/shell/zsh/ai.zsh" "${HOME}/.config/zsh/ai.zsh"
+ensure_config_link_or_dir "${SCRIPT_DIR}/shell/zsh/ai-intents.tsv" "${HOME}/.config/zsh/ai-intents.tsv"
 ensure_config_link_or_dir "${SCRIPT_DIR}/shell/atuin/config.toml" "${HOME}/.config/atuin/config.toml"
 
 # Compile/prime Neovim NvChad base46 highlights if nvim is available
@@ -1082,6 +1117,27 @@ if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
             echo "${env_path}" > "${HOME}/.config/environment.d/10-dotfield-path.conf"
         fi
     fi
+fi
+
+# Ensure login shells (e.g. niri-session zsh -l) keep ~/.local/bin before
+# dbus-update-activation-environment --systemd --all overwrites environment.d PATH.
+if [[ "${DRY_RUN}" != true ]]; then
+    for profile_file in "${HOME}/.zprofile" "${HOME}/.bash_profile"; do
+        if [[ -f "${profile_file}" ]] && grep -q '\.local/bin' "${profile_file}" 2>/dev/null; then
+            continue
+        fi
+        cat >> "${profile_file}" <<'EOF'
+
+# DOTFIELD_LOCAL_BIN_PATH
+case ":${PATH}:" in
+    *:"${HOME}/.local/bin":*) ;;
+    *) export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}" ;;
+esac
+EOF
+    done
+fi
+
+if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
     ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/amane.service" "${HOME}/.config/systemd/user/amane.service"
     if [[ -f "${SCRIPT_DIR}/systemd/user/app.slice.d/10-oomd.conf" ]]; then
         if [[ "${DRY_RUN}" != true ]]; then

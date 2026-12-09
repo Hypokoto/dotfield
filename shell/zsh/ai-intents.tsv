@@ -1,0 +1,61 @@
+files	find large files	fd -t f -S +100M .	safe
+files	find largest files sorted by size	du -ah . | sort -rh | head -20	safe
+files	find recently modified files	fd -t f --changed-within 1d	safe
+files	disk usage summary	dust -d 2	safe
+files	filesystem free space	duf	safe
+files	search text in files	rg "<pattern>"	safe
+files	count lines of code	rg --files | xargs wc -l | sort -n	safe
+files	remove empty directories	fd -t d -e . -x rmdir {}	destructive
+files	clean python cache pycache	find . -type d -name __pycache__ -exec rm -rf {} +	destructive
+files	extract tar gz archive	tar -xzf <file.tar.gz>	safe
+files	create tar zst archive	tar --zstd -cf <out.tar.zst> <dir>	safe
+process	kill process on port	fuser -k <port>/tcp	destructive
+process	show listening ports	ss -tulanp	safe
+process	find process using port	ss -tlnp | rg :<port>	safe
+process	top memory processes	ps aux --sort=-%mem | head -20	safe
+process	top cpu processes	ps aux --sort=-%cpu | head -20	safe
+process	kill highest ram process	dotfield-kill-ram	destructive
+git	undo last commit keep changes	git reset --soft HEAD~1	safe
+git	undo last commit discard changes	git reset --hard HEAD~1	destructive
+git	amend last commit message	git commit --amend	safe
+git	push set upstream branch	git push -u origin HEAD	safe
+git	force push safely	git push --force-with-lease	destructive
+git	stash uncommitted changes	git stash push -m "<msg>"	safe
+git	pop latest stash	git stash pop	safe
+git	show compact git log	git log --oneline --graph --decorate -n 20	safe
+git	discard unstaged file changes	git checkout -- <file>	destructive
+git	clean untracked files dry run	git clean -nd	safe
+git	clean untracked files force	git clean -fd	destructive
+git	delete local branch	git branch -d <branch>	destructive
+rust	check rust project	cargo check --workspace	safe
+rust	lint rust with clippy	cargo clippy --workspace --all-targets -- -D warnings	safe
+rust	run rust tests	cargo test --workspace	safe
+rust	format rust code	cargo fmt --all	safe
+rust	build release binary	cargo build --release	safe
+rust	update cargo dependencies	cargo update	safe
+python	create python venv with uv	uv venv	safe
+python	install python package with uv	uv pip install <pkg>	safe
+python	run pytest	pytest -q	safe
+systemd	list failed systemd units	systemctl --failed; systemctl --user --failed	safe
+systemd	restart user service	systemctl --user restart <service>	destructive
+systemd	view user service logs	journalctl --user -u <service> -n 50 --no-pager	safe
+systemd	follow system logs	journalctl -f -n 50	safe
+systemd	check boot time	systemd-analyze blame | head -20	safe
+arch	update arch system packages	sudo pacman -Syu	safe
+arch	search arch packages	pacman -Ss <pkg>	safe
+arch	remove package and deps	sudo pacman -Rns <pkg>	destructive
+arch	clean pacman package cache	sudo paccache -r	destructive
+arch	find package owning file	pacman -Qo <path>	safe
+arch	list orphan packages	pacman -Qtdq	safe
+docker	list running containers	docker ps	safe
+docker	view container logs	docker logs -f --tail 100 <container>	safe
+docker	prune unused docker data	docker system prune -af	destructive
+network	show public ip address	curl -s https://icanhazip.com	safe
+network	dns lookup	doggo <domain>	safe
+network	test tcp port connectivity	nc -zv <host> <port>	safe
+network	run network doctor	dotfield-network-doctor	safe
+wayland	reload niri config	niri msg action load-config-file	safe
+wayland	list niri outputs	niri msg outputs	safe
+wayland	list niri windows	niri msg windows	safe
+wayland	reload sway config	swaymsg reload	safe
+latex	make pdf from latex	pdflatex -interaction=nonstopmode <file.tex>	safe

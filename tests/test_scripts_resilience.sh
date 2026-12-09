@@ -568,12 +568,72 @@ header "Test 13: Declarative Niri Configuration Validation"
 )
 
 # ------------------------------------------------------------------------------
+# Test 13b: AMD dGPU AC/Battery Runtime PM & DRM Wake Helper
+# ------------------------------------------------------------------------------
+header "Test 13b: AMD dGPU Runtime PM & DRM Wake Helper"
+(
+    MOCK_SYSFS="${TEST_TMP}/dgpu_sysfs"
+    MOCK_DEV="${TEST_TMP}/dgpu_dev"
+    mkdir -p \
+        "${MOCK_SYSFS}/class/power_supply/ACAD" \
+        "${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/power" \
+        "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/power" \
+        "${MOCK_SYSFS}/bus/pci/drivers/amdgpu" \
+        "${MOCK_SYSFS}/class/drm/card1/device/power" \
+        "${MOCK_DEV}/dri"
+
+    echo "Mains" > "${MOCK_SYSFS}/class/power_supply/ACAD/type"
+    echo "0" > "${MOCK_SYSFS}/class/power_supply/ACAD/online"
+
+    echo "0x1002" > "${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/vendor"
+    echo "0x038000" > "${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/class"
+    echo "auto" > "${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/power/control"
+    ln -sfn "${MOCK_SYSFS}/bus/pci/drivers/amdgpu" "${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/driver"
+
+    echo "0x1002" > "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/vendor"
+    echo "0x030000" > "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/class"
+    echo "1" > "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/boot_vga"
+    echo "on" > "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/power/control"
+    ln -sfn "${MOCK_SYSFS}/bus/pci/drivers/amdgpu" "${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/driver"
+
+    # AC plugged in -> secondary dGPU becomes "on", primary iGPU untouched
+    echo "1" > "${MOCK_SYSFS}/class/power_supply/ACAD/online"
+    DOTFIELD_SYSFS_ROOT="${MOCK_SYSFS}" bash "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug"
+    if [[ "$(<"${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/power/control")" == "on" ]]; then
+        pass "dotfield-dgpu-hotplug set secondary dGPU power/control=on on AC"
+    else
+        fail "Expected dGPU power/control=on on AC"
+    fi
+
+    # AC unplugged -> secondary dGPU returns to "auto", primary iGPU stays "on"
+    echo "0" > "${MOCK_SYSFS}/class/power_supply/ACAD/online"
+    DOTFIELD_SYSFS_ROOT="${MOCK_SYSFS}" bash "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug"
+    if [[ "$(<"${MOCK_SYSFS}/bus/pci/devices/0000:03:00.0/power/control")" == "auto" ]] \
+        && [[ "$(<"${MOCK_SYSFS}/bus/pci/devices/0000:08:00.0/power/control")" == "on" ]]; then
+        pass "dotfield-dgpu-hotplug restored dGPU power/control=auto on battery without touching iGPU"
+    else
+        fail "Unexpected power/control values on battery transition"
+    fi
+
+    # wake_suspended_drm opens suspended DRM card cleanly without failing
+    echo "suspended" > "${MOCK_SYSFS}/class/drm/card1/device/power/runtime_status"
+    : > "${MOCK_DEV}/dri/card1"
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/scripts/lib/env.sh"
+    if DOTFIELD_SYSFS_ROOT="${MOCK_SYSFS}" DOTFIELD_DEV_ROOT="${MOCK_DEV}" DOTFIELD_DRM_WAKE_WAIT=0 wake_suspended_drm; then
+        pass "wake_suspended_drm probed suspended DRM card cleanly"
+    else
+        fail "wake_suspended_drm returned non-zero status"
+    fi
+)
+
+# ------------------------------------------------------------------------------
 # Test 14: Shellcheck across all repository scripts
 # ------------------------------------------------------------------------------
 header "Test 14: ShellCheck Verification Across Repository"
 if command -v shellcheck >/dev/null 2>&1; then
     # shellcheck disable=SC2046
-    if shellcheck $(find "${SCRIPT_DIR}/scripts" -name "*.sh") "${SCRIPT_DIR}/setup.sh" "${SCRIPT_DIR}/tests/test_scripts_resilience.sh"; then
+    if shellcheck $(find "${SCRIPT_DIR}/scripts" -name "*.sh") "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug" "${SCRIPT_DIR}/setup.sh" "${SCRIPT_DIR}/tests/test_scripts_resilience.sh"; then
         pass "All repository shell scripts passed ShellCheck with 0 warnings/errors"
     else
         fail "ShellCheck found issues in scripts"

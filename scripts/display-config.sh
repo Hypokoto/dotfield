@@ -51,6 +51,7 @@ notify() {
 }
 
 detect_external() {
+    wake_suspended_drm
     local ext=""
     if is_sway && command -v swaymsg >/dev/null 2>&1; then
         ext=$(swaymsg -t get_outputs 2>/dev/null | jq -r '.[].name' 2>/dev/null | grep -v 'eDP-1' | head -n 1 || true)

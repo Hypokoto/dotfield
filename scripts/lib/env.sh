@@ -130,3 +130,45 @@ safe_notify() {
         notify-send "${args[@]}" "${title}" "${body}" 2>/dev/null || true
     fi
 }
+
+# 6. Wake runtime-suspended DRM GPUs (e.g. D3cold dGPUs) so HPD/connectors are re-probed
+wake_suspended_drm() {
+    local sysfs_root="${DOTFIELD_SYSFS_ROOT:-/sys}"
+    local dev_root="${DOTFIELD_DEV_ROOT:-/dev}"
+    local wait_secs="${DOTFIELD_DRM_WAKE_WAIT:-0.3}"
+    local woke=0
+    local card_dir card status_file status node render_dir render_node
+
+    for card_dir in "${sysfs_root}/class/drm"/card[0-9]*; do
+        [[ -d "${card_dir}" ]] || continue
+        card="$(basename "${card_dir}")"
+        [[ "${card}" =~ ^card[0-9]+$ ]] || continue
+
+        status_file="${card_dir}/device/power/runtime_status"
+        [[ -r "${status_file}" ]] || continue
+        status="$(<"${status_file}")"
+        [[ "${status}" == "suspended" ]] || continue
+
+        node="${dev_root}/dri/${card}"
+        if [[ -r "${node}" ]] && exec 3< "${node}" 2>/dev/null; then
+            exec 3<&-
+            woke=1
+            continue
+        fi
+
+        for render_dir in "${card_dir}/device/drm"/renderD*; do
+            [[ -d "${render_dir}" ]] || continue
+            render_node="${dev_root}/dri/$(basename "${render_dir}")"
+            if [[ -r "${render_node}" ]] && exec 3< "${render_node}" 2>/dev/null; then
+                exec 3<&-
+                woke=1
+                break
+            fi
+        done
+    done
+
+    if [[ "${woke}" -eq 1 && "${wait_secs}" != "0" ]]; then
+        sleep "${wait_secs}"
+    fi
+    return 0
+}

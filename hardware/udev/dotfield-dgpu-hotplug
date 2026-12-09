@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Toggle PCI runtime PM control on non-boot AMD dGPUs based on AC mains status.
+# Keeps secondary AMD GPUs awake on AC power so HDMI/DP hotplug interrupts fire
+# immediately, while preserving D3cold/BACO runtime power saving on battery.
+
+set -euo pipefail
+
+SYSFS_ROOT="${DOTFIELD_SYSFS_ROOT:-/sys}"
+
+is_ac_online() {
+    local ps type_val online_val
+    for ps in "${SYSFS_ROOT}/class/power_supply"/*; do
+        [[ -d "${ps}" ]] || continue
+        [[ -r "${ps}/type" && -r "${ps}/online" ]] || continue
+        type_val="$(<"${ps}/type")"
+        online_val="$(<"${ps}/online")"
+        if [[ "${type_val}" == "Mains" && "${online_val}" == "1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_secondary_amdgpu() {
+    local dev="$1"
+    local vendor class_val boot_vga driver_link
+
+    [[ -r "${dev}/vendor" && -r "${dev}/class" ]] || return 1
+    vendor="$(<"${dev}/vendor")"
+    [[ "${vendor}" == "0x1002" ]] || return 1
+
+    [[ -L "${dev}/driver" ]] || return 1
+    driver_link="$(readlink -f "${dev}/driver" 2>/dev/null || true)"
+    [[ "${driver_link##*/}" == "amdgpu" ]] || return 1
+
+    class_val="$(<"${dev}/class")"
+    if [[ "${class_val}" == "0x038000" ]]; then
+        return 0
+    fi
+    if [[ "${class_val}" == "0x030000" && -r "${dev}/boot_vga" ]]; then
+        boot_vga="$(<"${dev}/boot_vga")"
+        [[ "${boot_vga}" == "0" ]] && return 0
+    fi
+    return 1
+}
+
+main() {
+    local target="auto"
+    if is_ac_online; then
+        target="on"
+    fi
+
+    local dev
+    for dev in "${SYSFS_ROOT}/bus/pci/devices"/*; do
+        [[ -d "${dev}" ]] || continue
+        is_secondary_amdgpu "${dev}" || continue
+        if [[ -w "${dev}/power/control" ]]; then
+            printf '%s\n' "${target}" > "${dev}/power/control"
+        fi
+    done
+}
+
+main "$@"

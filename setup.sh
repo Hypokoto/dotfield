@@ -1097,23 +1097,42 @@ if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
         fi
     fi
 
-    # System-level systemd-oomd & zram-generator drop-ins (requires sudo)
+    # System-level systemd-oomd, zram-generator, and AMD dGPU hotplug udev drop-ins (requires sudo)
     if [[ "${DRY_RUN}" == true ]]; then
         info "[dry-run] sudo install -m 0644 -D ${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf /etc/systemd/oomd.conf.d/10-dotfield.conf"
         info "[dry-run] sudo install -m 0644 -D ${SCRIPT_DIR}/systemd/system/zram-generator.conf /etc/systemd/zram-generator.conf"
         info "[dry-run] sudo systemctl enable --now systemd-oomd.service"
-    elif command -v sudo >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" ]]; then
-        if run_sudo mkdir -p /etc/systemd/oomd.conf.d \
-            && run_sudo cp "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" /etc/systemd/oomd.conf.d/10-dotfield.conf \
-            && run_sudo chmod 0644 /etc/systemd/oomd.conf.d/10-dotfield.conf; then
-            if [[ -f "${SCRIPT_DIR}/systemd/system/zram-generator.conf" ]]; then
-                run_sudo cp "${SCRIPT_DIR}/systemd/system/zram-generator.conf" /etc/systemd/zram-generator.conf \
-                    && run_sudo chmod 0644 /etc/systemd/zram-generator.conf || true
+        info "[dry-run] sudo install -m 0755 -D ${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug /usr/local/libexec/dotfield/dgpu-hotplug"
+        info "[dry-run] sudo install -m 0644 -D ${SCRIPT_DIR}/hardware/udev/90-amd-dgpu-hotplug.rules /etc/udev/rules.d/90-amd-dgpu-hotplug.rules"
+        info "[dry-run] sudo udevadm control --reload-rules && sudo /usr/local/libexec/dotfield/dgpu-hotplug"
+    elif command -v sudo >/dev/null 2>&1; then
+        if [[ -f "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" ]]; then
+            if run_sudo mkdir -p /etc/systemd/oomd.conf.d \
+                && run_sudo cp "${SCRIPT_DIR}/systemd/system/oomd.conf.d/10-dotfield.conf" /etc/systemd/oomd.conf.d/10-dotfield.conf \
+                && run_sudo chmod 0644 /etc/systemd/oomd.conf.d/10-dotfield.conf; then
+                if [[ -f "${SCRIPT_DIR}/systemd/system/zram-generator.conf" ]]; then
+                    run_sudo cp "${SCRIPT_DIR}/systemd/system/zram-generator.conf" /etc/systemd/zram-generator.conf \
+                        && run_sudo chmod 0644 /etc/systemd/zram-generator.conf || true
+                fi
+                run_sudo systemctl enable --now systemd-oomd.service 2>/dev/null || true
+                success "Configured systemd-oomd + zram-generator"
+            else
+                warn "Skipped system-level systemd-oomd setup (sudo permissions required)"
             fi
-            run_sudo systemctl enable --now systemd-oomd.service 2>/dev/null || true
-            success "Configured systemd-oomd + zram-generator"
-        else
-            warn "Skipped system-level systemd-oomd setup (sudo permissions required)"
+        fi
+
+        if [[ -f "${SCRIPT_DIR}/hardware/udev/90-amd-dgpu-hotplug.rules" && -f "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug" ]]; then
+            if run_sudo mkdir -p /usr/local/libexec/dotfield /etc/udev/rules.d \
+                && run_sudo cp "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug" /usr/local/libexec/dotfield/dgpu-hotplug \
+                && run_sudo chmod 0755 /usr/local/libexec/dotfield/dgpu-hotplug \
+                && run_sudo cp "${SCRIPT_DIR}/hardware/udev/90-amd-dgpu-hotplug.rules" /etc/udev/rules.d/90-amd-dgpu-hotplug.rules \
+                && run_sudo chmod 0644 /etc/udev/rules.d/90-amd-dgpu-hotplug.rules; then
+                run_sudo udevadm control --reload-rules 2>/dev/null || true
+                run_sudo /usr/local/libexec/dotfield/dgpu-hotplug 2>/dev/null || true
+                success "Configured AC-aware AMD dGPU HDMI/DP hotplug udev rules"
+            else
+                warn "Skipped AMD dGPU hotplug udev rules (sudo permissions required)"
+            fi
         fi
     fi
 fi

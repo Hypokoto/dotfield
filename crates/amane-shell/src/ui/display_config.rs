@@ -1,4 +1,6 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use amane::{
@@ -10,6 +12,8 @@ use niri_ipc::{ConfiguredMode, ConfiguredPosition, ModeToSet, OutputAction, Posi
 use crate::config::ConfigService;
 use crate::services::niri::NiriService;
 use crate::ui::tokens::{ThemeTokens, radius, spacing};
+
+static DRM_WAKE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct DisplayPreset {
@@ -84,6 +88,102 @@ impl Service for DisplayConfigService {
     }
 }
 
+fn is_drm_card_name(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn find_suspended_drm_nodes(drm_class_dir: &Path, dev_dri_dir: &Path) -> Vec<Vec<PathBuf>> {
+    let Ok(entries) = std::fs::read_dir(drm_class_dir) else {
+        return Vec::new();
+    };
+
+    let mut groups = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_drm_card_name(name) {
+            continue;
+        }
+
+        let status_path = path.join("device/power/runtime_status");
+        let Ok(status) = std::fs::read_to_string(status_path) else {
+            continue;
+        };
+        if status.trim() != "suspended" {
+            continue;
+        }
+
+        let mut candidates = vec![dev_dri_dir.join(name)];
+        if let Ok(drm_nodes) = std::fs::read_dir(path.join("device/drm")) {
+            let mut renders: Vec<PathBuf> = drm_nodes
+                .flatten()
+                .filter_map(|node| {
+                    let n = node.file_name();
+                    let s = n.to_str()?;
+                    s.starts_with("renderD").then(|| dev_dri_dir.join(s))
+                })
+                .collect();
+            renders.sort();
+            candidates.extend(renders);
+        }
+        groups.push(candidates);
+    }
+
+    groups
+}
+
+fn wake_suspended_drm_devices() -> bool {
+    let groups = find_suspended_drm_nodes(Path::new("/sys/class/drm"), Path::new("/dev/dri"));
+    let mut woke = false;
+    for candidates in groups {
+        for node in candidates {
+            if std::fs::File::open(&node).is_ok() {
+                woke = true;
+                break;
+            }
+        }
+    }
+    woke
+}
+
+fn spawn_drm_wake_probe() {
+    if DRM_WAKE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                DRM_WAKE_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ClearOnDrop;
+
+        if wake_suspended_drm_devices() {
+            std::thread::sleep(Duration::from_millis(300));
+            let (_, externals, _) = collect_outputs();
+            let msg = if externals.is_empty() {
+                "Probed external GPU · No external monitor detected".to_string()
+            } else {
+                format!("External display ready: {}", externals.join(", "))
+            };
+            if crate::ui::modal_manager::ModalManager::is_open(
+                crate::ui::modal_manager::ModalType::DisplayConfig,
+            ) {
+                DisplayConfigService::write().status_message = Some(msg);
+                amane::request_frame();
+            }
+        }
+    });
+}
+
 pub fn toggle() {
     {
         let mut svc = DisplayConfigService::write();
@@ -94,6 +194,11 @@ pub fn toggle() {
     crate::ui::modal_manager::ModalManager::toggle(
         crate::ui::modal_manager::ModalType::DisplayConfig,
     );
+    if crate::ui::modal_manager::ModalManager::is_open(
+        crate::ui::modal_manager::ModalType::DisplayConfig,
+    ) {
+        spawn_drm_wake_probe();
+    }
 }
 
 pub fn open() {
@@ -106,6 +211,7 @@ pub fn open() {
     crate::ui::modal_manager::ModalManager::open_exclusive(
         crate::ui::modal_manager::ModalType::DisplayConfig,
     );
+    spawn_drm_wake_probe();
 }
 
 pub fn close() {
@@ -316,13 +422,29 @@ pub fn apply_preset(index: usize) {
         return;
     };
 
-    let (internal, externals, internal_width) = collect_outputs();
+    let (mut internal, mut externals, mut internal_width) = collect_outputs();
     let actions = match plan_preset_actions(preset.id, &internal, &externals, internal_width) {
         Ok(actions) => actions,
         Err(reason) => {
-            DisplayConfigService::write().status_message = Some(reason.to_string());
-            send_display_notification(reason, amane::Urgency::Normal);
-            return;
+            if reason == "No external display connected"
+                && (wake_suspended_drm_devices() || DRM_WAKE_IN_FLIGHT.load(Ordering::Acquire))
+            {
+                std::thread::sleep(Duration::from_millis(350));
+                (internal, externals, internal_width) = collect_outputs();
+                match plan_preset_actions(preset.id, &internal, &externals, internal_width) {
+                    Ok(actions) => actions,
+                    Err(retry_reason) => {
+                        DisplayConfigService::write().status_message =
+                            Some(retry_reason.to_string());
+                        send_display_notification(retry_reason, amane::Urgency::Normal);
+                        return;
+                    }
+                }
+            } else {
+                DisplayConfigService::write().status_message = Some(reason.to_string());
+                send_display_notification(reason, amane::Urgency::Normal);
+                return;
+            }
         }
     };
 
@@ -442,13 +564,17 @@ pub fn display_config_overlay() -> LayerWindow {
     }
 
     let preset_list = Column::new(preset_rows).width(Parent).gap(spacing::GAP_SM);
+    let subtitle = svc
+        .status_message
+        .as_deref()
+        .unwrap_or("Niri Native Outputs");
 
     let dialog = crate::ui::components::modal_shell(
         480.0,
         520.0,
         "󰍹",
         "Display Profiles",
-        Some("Niri Native Outputs"),
+        Some(subtitle),
         Box::new(preset_list),
         vec![("↑↓", "Navigate"), ("Enter", "Apply"), ("Esc", "Cancel")],
         close,
@@ -661,5 +787,48 @@ mod tests {
         assert!(!crate::ui::modal_manager::ModalManager::is_open(
             crate::ui::modal_manager::ModalType::DisplayConfig
         ));
+    }
+
+    #[test]
+    fn test_find_suspended_drm_nodes_filters_active_and_connectors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("amane_drm_test_{nanos}"));
+        let drm_class = root.join("sys/class/drm");
+        let dev_dri = root.join("dev/dri");
+
+        std::fs::create_dir_all(drm_class.join("card1/device/power")).unwrap();
+        std::fs::create_dir_all(drm_class.join("card1/device/drm/renderD129")).unwrap();
+        std::fs::write(
+            drm_class.join("card1/device/power/runtime_status"),
+            "suspended\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(drm_class.join("card2/device/power")).unwrap();
+        std::fs::write(
+            drm_class.join("card2/device/power/runtime_status"),
+            "active\n",
+        )
+        .unwrap();
+
+        // Connector entries (e.g. card1-HDMI-A-1) must be ignored even if their device is suspended.
+        std::fs::create_dir_all(drm_class.join("card1-HDMI-A-1/device/power")).unwrap();
+        std::fs::write(
+            drm_class.join("card1-HDMI-A-1/device/power/runtime_status"),
+            "suspended\n",
+        )
+        .unwrap();
+
+        let groups = find_suspended_drm_nodes(&drm_class, &dev_dri);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0],
+            vec![dev_dri.join("card1"), dev_dri.join("renderD129")]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

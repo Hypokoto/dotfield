@@ -1,0 +1,4 @@
+# Keep secondary AMD dGPUs awake on AC power so external HDMI/DP hotplug fires
+# immediately, while restoring runtime PM (auto) when running on battery.
+ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="amdgpu", ATTR{vendor}=="0x1002", RUN+="/usr/local/libexec/dotfield/dgpu-hotplug"
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", RUN+="/usr/local/libexec/dotfield/dgpu-hotplug"

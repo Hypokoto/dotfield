@@ -17,7 +17,6 @@ pub struct DisplayPreset {
     pub icon: &'static str,
     pub title: &'static str,
     pub subtitle: &'static str,
-    pub command: &'static str,
 }
 
 pub static PRESETS: &[DisplayPreset] = &[
@@ -26,49 +25,42 @@ pub static PRESETS: &[DisplayPreset] = &[
         icon: "󰍹",
         title: "144Hz High Performance",
         subtitle: "eDP-1: 1920x1080 @ 144Hz (Gaming)",
-        command: "wlr-randr --output eDP-1 --mode 1920x1080@144.003Hz",
     },
     DisplayPreset {
         id: "60hz",
         icon: "󰌢",
         title: "60Hz Battery Saver",
         subtitle: "eDP-1: 1920x1080 @ 60Hz (Battery)",
-        command: "wlr-randr --output eDP-1 --mode 1920x1080@60.001Hz",
     },
     DisplayPreset {
         id: "extend-right",
         icon: "󰍺",
         title: "Extend Display (Right)",
-        subtitle: "Extend monitor right of eDP-1",
-        command: "ext=$(wlr-randr 2>/dev/null | grep -E '^[a-zA-Z0-9_-]+' | grep -v 'eDP-1' | head -n 1 | awk '{print $1}'); [ -n \"$ext\" ] && wlr-randr --output eDP-1 --pos 0,0 --output \"$ext\" --pos 1920,0",
+        subtitle: "Extend external display right of eDP-1",
     },
     DisplayPreset {
         id: "mirror",
         icon: "󰍺",
         title: "Mirror Display",
-        subtitle: "Clone internal display to external",
-        command: "ext=$(wlr-randr 2>/dev/null | grep -E '^[a-zA-Z0-9_-]+' | grep -v 'eDP-1' | head -n 1 | awk '{print $1}'); [ -n \"$ext\" ] && wlr-randr --output eDP-1 --pos 0,0 --output \"$ext\" --pos 0,0",
+        subtitle: "Overlay external display at 0,0",
     },
     DisplayPreset {
         id: "laptop-only",
         icon: "󰍹",
         title: "Laptop Screen Only",
         subtitle: "Enable eDP-1, power down external",
-        command: "ext=$(wlr-randr 2>/dev/null | grep -E '^[a-zA-Z0-9_-]+' | grep -v 'eDP-1' | head -n 1 | awk '{print $1}'); [ -n \"$ext\" ] && wlr-randr --output eDP-1 --on --output \"$ext\" --off",
     },
     DisplayPreset {
         id: "clamshell",
         icon: "󰍺",
         title: "External Screen Only",
         subtitle: "Disable eDP-1, route to external",
-        command: "ext=$(wlr-randr 2>/dev/null | grep -E '^[a-zA-Z0-9_-]+' | grep -v 'eDP-1' | head -n 1 | awk '{print $1}'); [ -n \"$ext\" ] && wlr-randr --output \"$ext\" --on --pos 0,0 --output eDP-1 --off",
     },
     DisplayPreset {
-        id: "kanshi",
+        id: "auto",
         icon: "󰑐",
-        title: "Kanshi Autoconfig",
-        subtitle: "Re-evaluate hotplug autoconfig",
-        command: "pkill -HUP kanshi 2>/dev/null || (setsid kanshi </dev/null >/dev/null 2>&1 &)",
+        title: "Auto Layout",
+        subtitle: "Enable all connected displays at native layout",
     },
 ];
 
@@ -127,315 +119,245 @@ pub fn close() {
     );
 }
 
-fn get_external_display() -> Option<String> {
-    // 1. Check native Niri IPC outputs first via persistent direct socket
+fn collect_outputs() -> (String, Vec<String>, i32) {
+    let mut internal = "eDP-1".to_string();
+    let mut externals: Vec<String> = Vec::new();
+    let mut internal_width = 1920;
+
     if let Ok(outputs) = NiriService::query_outputs() {
-        for key in outputs.keys() {
-            if !key.starts_with("eDP") && !key.starts_with("Writeback") {
-                return Some(key.clone());
+        let mut keys: Vec<String> = outputs.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            if key.starts_with("eDP") {
+                internal = key.clone();
+                if let Some(logical) = outputs.get(&key).and_then(|o| o.logical.as_ref())
+                    && logical.width > 0
+                {
+                    internal_width = logical.width as i32;
+                }
+            } else if !key.starts_with("Writeback") {
+                externals.push(key);
             }
         }
     }
 
-    // 2. Check Sway outputs
-    if let Ok(output) = Command::new("swaymsg").args(["-t", "get_outputs"]).output()
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        && let Some(arr) = val.as_array()
+    // Fallback: include DRM-connected external ports even if Niri has not mapped them yet.
+    if externals.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/sys/class/drm")
     {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(|n| n.as_str())
-                && !name.starts_with("eDP")
-                && !name.starts_with("Writeback")
-            {
-                return Some(name.to_string());
-            }
-        }
-    }
-
-    // 3. Check wlr-randr outputs
-    if let Ok(output) = Command::new("wlr-randr").output() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if line.starts_with(' ') || line.is_empty() {
-                continue;
-            }
-            if let Some(first) = line.split_whitespace().next()
-                && !first.starts_with("eDP")
-                && !first.starts_with("Writeback")
-            {
-                return Some(first.to_string());
-            }
-        }
-    }
-
-    // 4. Direct DRM sysfs fallback for connected displays that might be unmapped
-    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
             let path = entry.path();
-            let status_file = path.join("status");
-            if let Ok(content) = std::fs::read_to_string(&status_file)
+            if let Ok(content) = std::fs::read_to_string(path.join("status"))
                 && content.trim() == "connected"
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
                 let port = name.split_once('-').map(|(_, p)| p).unwrap_or(name);
-                if !port.starts_with("eDP") && !port.starts_with("Writeback") {
-                    return Some(port.to_string());
+                if !port.starts_with("eDP")
+                    && !port.starts_with("Writeback")
+                    && !externals.iter().any(|existing| existing == port)
+                {
+                    externals.push(port.to_string());
                 }
             }
         }
+        externals.sort();
     }
 
-    None
+    (internal, externals, internal_width)
+}
+
+pub fn plan_preset_actions(
+    preset_id: &str,
+    internal: &str,
+    externals: &[String],
+    internal_logical_width: i32,
+) -> Result<Vec<(String, OutputAction)>, &'static str> {
+    let pos = |x: i32, y: i32| OutputAction::Position {
+        position: PositionToSet::Specific(ConfiguredPosition { x, y }),
+    };
+
+    match preset_id {
+        "144hz" => Ok(vec![
+            (internal.to_string(), OutputAction::On),
+            (
+                internal.to_string(),
+                OutputAction::Mode {
+                    mode: ModeToSet::Specific(ConfiguredMode {
+                        width: 1920,
+                        height: 1080,
+                        refresh: Some(144.003),
+                    }),
+                },
+            ),
+        ]),
+        "60hz" => Ok(vec![
+            (internal.to_string(), OutputAction::On),
+            (
+                internal.to_string(),
+                OutputAction::Mode {
+                    mode: ModeToSet::Specific(ConfiguredMode {
+                        width: 1920,
+                        height: 1080,
+                        refresh: Some(60.001),
+                    }),
+                },
+            ),
+        ]),
+        "extend-right" => {
+            if externals.is_empty() {
+                return Err("No external display connected");
+            }
+            let mut actions = vec![
+                (internal.to_string(), OutputAction::On),
+                (internal.to_string(), pos(0, 0)),
+            ];
+            for (idx, ext) in externals.iter().enumerate() {
+                actions.push((ext.clone(), OutputAction::On));
+                actions.push((
+                    ext.clone(),
+                    if idx == 0 {
+                        pos(internal_logical_width.max(1), 0)
+                    } else {
+                        OutputAction::Position {
+                            position: PositionToSet::Automatic,
+                        }
+                    },
+                ));
+            }
+            Ok(actions)
+        }
+        "mirror" => {
+            let Some(ext) = externals.first() else {
+                return Err("No external display connected");
+            };
+            Ok(vec![
+                (internal.to_string(), OutputAction::On),
+                (internal.to_string(), pos(0, 0)),
+                (ext.clone(), OutputAction::On),
+                (ext.clone(), pos(0, 0)),
+            ])
+        }
+        "laptop-only" => {
+            // Enable internal panel before powering down externals so Niri always keeps an active head.
+            let mut actions = vec![(internal.to_string(), OutputAction::On)];
+            for ext in externals {
+                actions.push((ext.clone(), OutputAction::Off));
+            }
+            Ok(actions)
+        }
+        "clamshell" => {
+            let Some(primary_ext) = externals.first() else {
+                return Err("No external display connected");
+            };
+            // Enable external output before turning off internal panel.
+            let mut actions = vec![
+                (primary_ext.clone(), OutputAction::On),
+                (primary_ext.clone(), pos(0, 0)),
+            ];
+            for ext in externals.iter().skip(1) {
+                actions.push((ext.clone(), OutputAction::On));
+                actions.push((
+                    ext.clone(),
+                    OutputAction::Position {
+                        position: PositionToSet::Automatic,
+                    },
+                ));
+            }
+            actions.push((internal.to_string(), OutputAction::Off));
+            Ok(actions)
+        }
+        "auto" => {
+            let mut actions = Vec::new();
+            for output in std::iter::once(internal).chain(externals.iter().map(String::as_str)) {
+                actions.push((output.to_string(), OutputAction::On));
+                actions.push((
+                    output.to_string(),
+                    OutputAction::Mode {
+                        mode: ModeToSet::Automatic,
+                    },
+                ));
+                actions.push((
+                    output.to_string(),
+                    OutputAction::Position {
+                        position: PositionToSet::Automatic,
+                    },
+                ));
+            }
+            Ok(actions)
+        }
+        _ => Err("Unknown display preset"),
+    }
+}
+
+fn send_display_notification(message: &str, urgency: amane::Urgency) {
+    if amane::Notifications::read().running() {
+        amane::Notifications::notify("dotfield", "Display Configurator", message, urgency);
+    } else {
+        let urgency_arg = match urgency {
+            amane::Urgency::Critical => "critical",
+            amane::Urgency::Low => "low",
+            amane::Urgency::Normal => "normal",
+        };
+        let _ = Command::new("notify-send")
+            .args([
+                "-a",
+                "dotfield",
+                "-u",
+                urgency_arg,
+                "Display Configurator",
+                message,
+            ])
+            .spawn();
+    }
 }
 
 pub fn apply_preset(index: usize) {
-    if let Some(preset) = PRESETS.get(index) {
-        let title = preset.title;
-        let ext_opt = get_external_display();
+    let Some(preset) = PRESETS.get(index) else {
+        return;
+    };
 
-        let switch_kanshi = |profile: &str| -> bool {
-            Command::new("kanshictl")
-                .args(["switch", profile])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        };
-
-        match preset.id {
-            "144hz" => {
-                let profile = if let Some(ref ext) = ext_opt {
-                    if ext.starts_with("DP") {
-                        "docked-dp"
-                    } else {
-                        "docked-dual"
-                    }
-                } else {
-                    "undocked"
-                };
-
-                if !switch_kanshi(profile) {
-                    let _ = NiriService::configure_output(
-                        "eDP-1".to_string(),
-                        OutputAction::Mode {
-                            mode: ModeToSet::Specific(ConfiguredMode {
-                                width: 1920,
-                                height: 1080,
-                                refresh: Some(144.003),
-                            }),
-                        },
-                    );
-                }
-            }
-            "60hz" => {
-                let profile = if let Some(ref ext) = ext_opt {
-                    if ext.starts_with("DP") {
-                        "docked-dp-60hz"
-                    } else {
-                        "docked-dual-60hz"
-                    }
-                } else {
-                    "undocked-60hz"
-                };
-
-                if !switch_kanshi(profile) {
-                    let _ = NiriService::configure_output(
-                        "eDP-1".to_string(),
-                        OutputAction::Mode {
-                            mode: ModeToSet::Specific(ConfiguredMode {
-                                width: 1920,
-                                height: 1080,
-                                refresh: Some(60.001),
-                            }),
-                        },
-                    );
-                }
-            }
-            "extend-right" => {
-                if let Some(ref ext) = ext_opt {
-                    let profile = if ext.starts_with("DP") {
-                        "docked-dp"
-                    } else {
-                        "docked-dual"
-                    };
-
-                    if !switch_kanshi(profile) {
-                        let _ =
-                            NiriService::configure_output("eDP-1".to_string(), OutputAction::On);
-                        let _ = NiriService::configure_output(
-                            "eDP-1".to_string(),
-                            OutputAction::Position {
-                                position: PositionToSet::Specific(ConfiguredPosition {
-                                    x: 0,
-                                    y: 0,
-                                }),
-                            },
-                        );
-                        let _ = NiriService::configure_output(ext.clone(), OutputAction::On);
-                        let _ = NiriService::configure_output(
-                            ext.clone(),
-                            OutputAction::Position {
-                                position: PositionToSet::Specific(ConfiguredPosition {
-                                    x: 1920,
-                                    y: 0,
-                                }),
-                            },
-                        );
-                    }
-                }
-            }
-            "mirror" => {
-                if let Some(ref ext) = ext_opt {
-                    let profile = if ext.starts_with("DP") {
-                        "docked-mirror-dp"
-                    } else {
-                        "docked-mirror-hdmi"
-                    };
-
-                    if !switch_kanshi(profile) {
-                        let _ =
-                            NiriService::configure_output("eDP-1".to_string(), OutputAction::On);
-                        let _ = NiriService::configure_output(
-                            "eDP-1".to_string(),
-                            OutputAction::Position {
-                                position: PositionToSet::Specific(ConfiguredPosition {
-                                    x: 0,
-                                    y: 0,
-                                }),
-                            },
-                        );
-                        let _ = NiriService::configure_output(ext.clone(), OutputAction::On);
-                        let _ = NiriService::configure_output(
-                            ext.clone(),
-                            OutputAction::Position {
-                                position: PositionToSet::Specific(ConfiguredPosition {
-                                    x: 0,
-                                    y: 0,
-                                }),
-                            },
-                        );
-                    }
-                }
-            }
-            "laptop-only" => {
-                if let Some(ref ext) = ext_opt {
-                    let profile = if ext.starts_with("DP") {
-                        "laptop-only-dp"
-                    } else {
-                        "laptop-only-hdmi"
-                    };
-
-                    if !switch_kanshi(profile) {
-                        // Crucial: Turn internal display on BEFORE turning external display off
-                        let _ =
-                            NiriService::configure_output("eDP-1".to_string(), OutputAction::On);
-                        let _ = NiriService::configure_output(ext.clone(), OutputAction::Off);
-                    }
-                } else {
-                    let _ = switch_kanshi("undocked");
-                    let _ = NiriService::configure_output("eDP-1".to_string(), OutputAction::On);
-                }
-            }
-            "clamshell" => {
-                if let Some(ref ext) = ext_opt {
-                    let profile = if ext.starts_with("DP") {
-                        "clamshell-dp"
-                    } else {
-                        "clamshell-hdmi"
-                    };
-
-                    if !switch_kanshi(profile) {
-                        // Crucial: Turn external display on BEFORE turning internal display off
-                        let _ = NiriService::configure_output(ext.clone(), OutputAction::On);
-                        let _ = NiriService::configure_output(
-                            ext.clone(),
-                            OutputAction::Position {
-                                position: PositionToSet::Specific(ConfiguredPosition {
-                                    x: 0,
-                                    y: 0,
-                                }),
-                            },
-                        );
-                        let _ =
-                            NiriService::configure_output("eDP-1".to_string(), OutputAction::Off);
-                    }
-                }
-            }
-            "kanshi" => {
-                // Clean up any stale sockets before restarting
-                if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-                    && let Ok(entries) = std::fs::read_dir(&runtime_dir)
-                {
-                    for entry in entries.flatten() {
-                        if let Ok(name) = entry.file_name().into_string()
-                            && name.starts_with("fr.emersion.kanshi")
-                        {
-                            let _ = std::fs::remove_file(entry.path());
-                        }
-                    }
-                }
-                // Restart daemon cleanly via systemd or process restart
-                let status = Command::new("systemctl")
-                    .args(["--user", "restart", "kanshi.service"])
-                    .status();
-                if !status.is_ok_and(|s| s.success()) {
-                    let _ = Command::new("pkill").args(["-HUP", "kanshi"]).status();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let _ = Command::new("kanshictl").arg("reload").status();
-
-                // Auto-activate matching profile if display is connected
-                let auto_profile = if let Some(ref ext) = ext_opt {
-                    if ext.starts_with("DP") {
-                        "docked-dp"
-                    } else {
-                        "docked-dual"
-                    }
-                } else {
-                    "undocked"
-                };
-                let _ = switch_kanshi(auto_profile);
-            }
-            _ => {}
+    let (internal, externals, internal_width) = collect_outputs();
+    let actions = match plan_preset_actions(preset.id, &internal, &externals, internal_width) {
+        Ok(actions) => actions,
+        Err(reason) => {
+            DisplayConfigService::write().status_message = Some(reason.to_string());
+            send_display_notification(reason, amane::Urgency::Normal);
+            return;
         }
+    };
 
-        // Trigger wallpaper refresh for newly configured active displays
-        let home = std::env::var("HOME").unwrap_or_default();
-        let wp_script = format!("{home}/.config/dotfield/scripts/wallpaper.sh");
-        if std::path::Path::new(&wp_script).exists() {
-            let _ = Command::new("systemd-run")
-                .args([
-                    "--user",
-                    "--scope",
-                    "--quiet",
-                    "sh",
-                    "-c",
-                    &format!("sleep 0.3; exec {wp_script}"),
-                ])
-                .spawn();
+    for (output, action) in actions {
+        if let Err(err) = NiriService::configure_output(output.clone(), action) {
+            let msg = format!("Failed configuring {output}: {err}");
+            DisplayConfigService::write().status_message = Some(msg.clone());
+            send_display_notification(&msg, amane::Urgency::Critical);
+            return;
         }
-
-        if amane::Notifications::read().running() {
-            amane::Notifications::notify(
-                "dotfield",
-                "Display Configurator",
-                format!("Applied preset: {title}"),
-                amane::Urgency::Normal,
-            );
-        } else {
-            let _ = Command::new("notify-send")
-                .args([
-                    "-a",
-                    "dotfield",
-                    "-u",
-                    "normal",
-                    "Display Configurator",
-                    &format!("Applied preset: {title}"),
-                ])
-                .spawn();
-        }
-
-        close();
     }
+
+    // Trigger wallpaper refresh for newly configured active displays
+    let home = std::env::var("HOME").unwrap_or_default();
+    let wp_script = format!("{home}/.config/dotfield/scripts/wallpaper.sh");
+    if std::path::Path::new(&wp_script).exists() {
+        let _ = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "sh",
+                "-c",
+                "sleep 0.3; exec \"$1\"",
+                "_",
+                &wp_script,
+            ])
+            .spawn();
+    }
+
+    send_display_notification(
+        &format!("Applied preset: {}", preset.title),
+        amane::Urgency::Normal,
+    );
+    close();
 }
 
 pub fn display_config_overlay() -> LayerWindow {
@@ -526,7 +448,7 @@ pub fn display_config_overlay() -> LayerWindow {
         520.0,
         "󰍹",
         "Display Profiles",
-        Some("Kanshi Daemon"),
+        Some("Niri Native Outputs"),
         Box::new(preset_list),
         vec![("↑↓", "Navigate"), ("Enter", "Apply"), ("Esc", "Cancel")],
         close,
@@ -552,7 +474,7 @@ pub fn display_config_overlay() -> LayerWindow {
             if crate::ui::modal_manager::ModalManager::is_open(
                 crate::ui::modal_manager::ModalType::DisplayConfig,
             ) {
-                Keyboard::OnDemand
+                Keyboard::Exclusive
             } else {
                 Keyboard::None
             },
@@ -600,6 +522,120 @@ mod tests {
         assert_eq!(PRESETS.len(), 7);
         assert_eq!(PRESETS[0].id, "144hz");
         assert_eq!(PRESETS[1].id, "60hz");
+        assert_eq!(PRESETS[6].id, "auto");
+        assert!(PRESETS.iter().all(|p| p.id != "kanshi"));
+    }
+
+    #[test]
+    fn test_plan_extend_right_requires_external_display() {
+        let res = plan_preset_actions("extend-right", "eDP-1", &[], 1920);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_plan_extend_right_supports_arbitrary_connector_and_width() {
+        let externals = vec!["DP-2".to_string()];
+        let actions = plan_preset_actions("extend-right", "eDP-1", &externals, 1600).unwrap();
+
+        assert!(
+            actions
+                .iter()
+                .any(|(o, a)| o == "eDP-1" && matches!(a, OutputAction::On))
+        );
+        assert!(actions.iter().any(|(o, a)| {
+            o == "eDP-1"
+                && matches!(
+                    a,
+                    OutputAction::Position {
+                        position: PositionToSet::Specific(ConfiguredPosition { x: 0, y: 0 }),
+                    }
+                )
+        }));
+        assert!(
+            actions
+                .iter()
+                .any(|(o, a)| o == "DP-2" && matches!(a, OutputAction::On))
+        );
+        assert!(actions.iter().any(|(o, a)| {
+            o == "DP-2"
+                && matches!(
+                    a,
+                    OutputAction::Position {
+                        position: PositionToSet::Specific(ConfiguredPosition { x: 1600, y: 0 }),
+                    }
+                )
+        }));
+    }
+
+    #[test]
+    fn test_plan_clamshell_enables_external_before_disabling_internal() {
+        let externals = vec!["DP-2".to_string()];
+        let actions = plan_preset_actions("clamshell", "eDP-1", &externals, 1920).unwrap();
+
+        let ext_on_pos = actions
+            .iter()
+            .position(|(o, a)| o == "DP-2" && matches!(a, OutputAction::On))
+            .expect("external output must be turned On");
+        let int_off_pos = actions
+            .iter()
+            .position(|(o, a)| o == "eDP-1" && matches!(a, OutputAction::Off))
+            .expect("internal output must be turned Off");
+
+        assert!(ext_on_pos < int_off_pos);
+    }
+
+    #[test]
+    fn test_plan_laptop_only_enables_internal_before_disabling_externals() {
+        let externals = vec!["HDMI-A-1".to_string(), "DP-2".to_string()];
+        let actions = plan_preset_actions("laptop-only", "eDP-1", &externals, 1920).unwrap();
+
+        let int_on_pos = actions
+            .iter()
+            .position(|(o, a)| o == "eDP-1" && matches!(a, OutputAction::On))
+            .expect("internal output must be turned On");
+        let hdmi_off_pos = actions
+            .iter()
+            .position(|(o, a)| o == "HDMI-A-1" && matches!(a, OutputAction::Off))
+            .expect("HDMI-A-1 must be turned Off");
+        let dp_off_pos = actions
+            .iter()
+            .position(|(o, a)| o == "DP-2" && matches!(a, OutputAction::Off))
+            .expect("DP-2 must be turned Off");
+
+        assert!(int_on_pos < hdmi_off_pos);
+        assert!(int_on_pos < dp_off_pos);
+    }
+
+    #[test]
+    fn test_plan_auto_enables_all_outputs_with_automatic_mode_and_position() {
+        let externals = vec!["DP-2".to_string()];
+        let actions = plan_preset_actions("auto", "eDP-1", &externals, 1920).unwrap();
+
+        for output in ["eDP-1", "DP-2"] {
+            assert!(
+                actions
+                    .iter()
+                    .any(|(o, a)| o == output && matches!(a, OutputAction::On))
+            );
+            assert!(actions.iter().any(|(o, a)| {
+                o == output
+                    && matches!(
+                        a,
+                        OutputAction::Mode {
+                            mode: ModeToSet::Automatic,
+                        }
+                    )
+            }));
+            assert!(actions.iter().any(|(o, a)| {
+                o == output
+                    && matches!(
+                        a,
+                        OutputAction::Position {
+                            position: PositionToSet::Automatic,
+                        }
+                    )
+            }));
+        }
     }
 
     #[test]

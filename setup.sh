@@ -1017,11 +1017,11 @@ fi
 
 if [[ "${TARGET}" == "all" || "${TARGET}" == "sway" ]]; then
     ensure_config_link_or_dir "${SCRIPT_DIR}/compositor/sway" "${HOME}/.config/sway"
+    ensure_config_link_or_dir "${SCRIPT_DIR}/kanshi" "${HOME}/.config/kanshi"
 fi
 
 # Common Desktop Configurations
 ensure_config_link_or_dir "${SCRIPT_DIR}/launcher/fuzzel" "${HOME}/.config/fuzzel"
-ensure_config_link_or_dir "${SCRIPT_DIR}/kanshi" "${HOME}/.config/kanshi"
 ensure_config_link_or_dir "${SCRIPT_DIR}/wireplumber" "${HOME}/.config/wireplumber"
 ensure_config_link_or_dir "${SCRIPT_DIR}/terminals/ghostty" "${HOME}/.config/ghostty"
 ensure_config_link_or_dir "${SCRIPT_DIR}/terminals/foot" "${HOME}/.config/foot"
@@ -1083,7 +1083,6 @@ if [[ "${TARGET}" == "all" || "${TARGET}" == "niri" ]]; then
         fi
     fi
     ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/amane.service" "${HOME}/.config/systemd/user/amane.service"
-    ensure_config_link_or_dir "${SCRIPT_DIR}/systemd/user/kanshi.service" "${HOME}/.config/systemd/user/kanshi.service"
     if [[ -f "${SCRIPT_DIR}/systemd/user/app.slice.d/10-oomd.conf" ]]; then
         if [[ "${DRY_RUN}" != true ]]; then
             mkdir -p "${HOME}/.config/systemd/user/app.slice.d" 2>/dev/null || true
@@ -1186,8 +1185,9 @@ if [[ "${DRY_RUN}" != true ]]; then
                 if [[ -f "${HOME}/.config/systemd/user/amane.service" ]]; then
                     systemctl --user enable amane.service 2>/dev/null || true
                 fi
-                if [[ -f "${HOME}/.config/systemd/user/kanshi.service" ]] && command -v kanshi >/dev/null 2>&1; then
-                    systemctl --user enable kanshi.service 2>/dev/null || true
+                if systemctl --user is-enabled --quiet kanshi.service 2>/dev/null || systemctl --user is-active --quiet kanshi.service 2>/dev/null; then
+                    systemctl --user disable --now kanshi.service 2>/dev/null || true
+                    info "Disabled kanshi.service (Niri uses native output layout)"
                 fi
             fi
         fi
@@ -1210,13 +1210,6 @@ if [[ "${DRY_RUN}" != true ]]; then
                 info "Restarted amane.service"
             else
                 warn "Failed to restart amane.service"
-            fi
-        fi
-        if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet kanshi.service 2>/dev/null; then
-            if systemctl --user restart kanshi.service 2>/dev/null; then
-                info "Restarted kanshi.service"
-            else
-                warn "Failed to restart kanshi.service"
             fi
         fi
     fi

@@ -96,7 +96,7 @@ case "$CHOICE" in
     *"144Hz"*)
         apply_mode "eDP-1" "1920x1080@144.003Hz"
         EXT=$(detect_external)
-        if command -v kanshictl >/dev/null 2>&1; then
+        if is_sway && command -v kanshictl >/dev/null 2>&1; then
             if [[ -n "${EXT:-}" ]]; then
                 PROFILE="docked-dual"
                 if [[ "$EXT" == DP* ]]; then
@@ -112,7 +112,7 @@ case "$CHOICE" in
     *"60Hz"*)
         apply_mode "eDP-1" "1920x1080@60.001Hz"
         EXT=$(detect_external)
-        if command -v kanshictl >/dev/null 2>&1; then
+        if is_sway && command -v kanshictl >/dev/null 2>&1; then
             if [[ -n "${EXT:-}" ]]; then
                 PROFILE="docked-dual-60hz"
                 if [[ "$EXT" == DP* ]]; then
@@ -132,7 +132,7 @@ case "$CHOICE" in
             if [[ "$EXT" == DP* ]]; then
                 PROFILE="docked-dp"
             fi
-            if ! (command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
+            if ! (is_sway && command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
                 if is_sway && command -v swaymsg >/dev/null 2>&1; then
                     swaymsg "output eDP-1 enable pos 0 0; output $EXT enable pos 1920 0" >/dev/null 2>&1 || true
                 elif is_niri && command -v niri >/dev/null 2>&1; then
@@ -156,7 +156,7 @@ case "$CHOICE" in
             if [[ "$EXT" == DP* ]]; then
                 PROFILE="docked-mirror-dp"
             fi
-            if ! (command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
+            if ! (is_sway && command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
                 if is_sway && command -v swaymsg >/dev/null 2>&1; then
                     swaymsg "output eDP-1 enable pos 0 0; output $EXT enable pos 0 0" >/dev/null 2>&1 || true
                 elif is_niri && command -v niri >/dev/null 2>&1; then
@@ -180,7 +180,7 @@ case "$CHOICE" in
             if [[ "$EXT" == DP* ]]; then
                 PROFILE="laptop-only-dp"
             fi
-            if ! (command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
+            if ! (is_sway && command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
                 if is_sway && command -v swaymsg >/dev/null 2>&1; then
                     swaymsg "output eDP-1 enable; output $EXT disable" >/dev/null 2>&1 || true
                 elif is_niri && command -v niri >/dev/null 2>&1; then
@@ -192,8 +192,10 @@ case "$CHOICE" in
             fi
             notify "External display $EXT turned off"
         else
-            if command -v kanshictl >/dev/null 2>&1; then
+            if is_sway && command -v kanshictl >/dev/null 2>&1; then
                 kanshictl switch undocked 2>/dev/null || true
+            elif is_niri && command -v niri >/dev/null 2>&1; then
+                niri msg output eDP-1 on >/dev/null 2>&1 || true
             fi
             notify "Internal laptop display active"
         fi
@@ -205,7 +207,7 @@ case "$CHOICE" in
             if [[ "$EXT" == DP* ]]; then
                 PROFILE="clamshell-dp"
             fi
-            if ! (command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
+            if ! (is_sway && command -v kanshictl >/dev/null 2>&1 && kanshictl switch "$PROFILE" 2>/dev/null); then
                 if is_sway && command -v swaymsg >/dev/null 2>&1; then
                     swaymsg "output $EXT enable pos 0 0; output eDP-1 disable" >/dev/null 2>&1 || true
                 elif is_niri && command -v niri >/dev/null 2>&1; then
@@ -227,17 +229,23 @@ case "$CHOICE" in
         fi
         ;;
     *"Reload Kanshi"*)
-        if command -v kanshictl >/dev/null 2>&1 && kanshictl reload >/dev/null 2>&1; then
-            notify "Reloaded Kanshi display profiles"
-        elif systemctl --user is-active --quiet kanshi.service; then
-            systemctl --user restart kanshi.service
-            notify "Restarted Kanshi systemd service"
-        elif pgrep -x kanshi >/dev/null 2>&1; then
-            pkill -HUP kanshi
-            notify "Reloaded Kanshi display daemon"
-        else
-            systemctl --user start kanshi.service 2>/dev/null || (setsid kanshi </dev/null >/dev/null 2>&1 &)
-            notify "Started Kanshi display daemon"
+        if is_sway; then
+            if command -v kanshictl >/dev/null 2>&1 && kanshictl reload >/dev/null 2>&1; then
+                notify "Reloaded Kanshi display profiles"
+            elif pgrep -x kanshi >/dev/null 2>&1; then
+                pkill -HUP kanshi
+                notify "Reloaded Kanshi display daemon"
+            else
+                setsid kanshi </dev/null >/dev/null 2>&1 &
+                notify "Started Kanshi display daemon"
+            fi
+        elif is_niri && command -v niri >/dev/null 2>&1; then
+            for out in $(niri msg -j outputs 2>/dev/null | jq -r 'keys[]' 2>/dev/null || true); do
+                niri msg output "$out" on >/dev/null 2>&1 || true
+                niri msg output "$out" mode auto >/dev/null 2>&1 || true
+                niri msg output "$out" position auto >/dev/null 2>&1 || true
+            done
+            notify "Reset Niri outputs to automatic layout"
         fi
         ;;
 esac

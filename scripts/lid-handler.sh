@@ -59,7 +59,7 @@ case "$ACTION" in
                 PROFILE="clamshell-dp"
             fi
 
-            if command -v kanshictl >/dev/null 2>&1; then
+            if is_sway && command -v kanshictl >/dev/null 2>&1; then
                 kanshictl switch "$PROFILE" 2>/dev/null || true
             fi
 
@@ -103,7 +103,7 @@ case "$ACTION" in
                 PROFILE="docked-dp"
             fi
 
-            if command -v kanshictl >/dev/null 2>&1; then
+            if is_sway && command -v kanshictl >/dev/null 2>&1; then
                 kanshictl switch "$PROFILE" 2>/dev/null || true
             fi
 
@@ -131,7 +131,7 @@ case "$ACTION" in
             notify "Dual Display Mode: eDP-1 and ${EXT} active."
         else
             # Reopened lid undocked -> ensure internal display is on
-            if command -v kanshictl >/dev/null 2>&1; then
+            if is_sway && command -v kanshictl >/dev/null 2>&1; then
                 kanshictl switch undocked 2>/dev/null || true
             fi
 

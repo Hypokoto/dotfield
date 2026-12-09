@@ -243,7 +243,7 @@ pub fn get_shell_actions() -> Vec<ShellAction> {
             id: "display",
             icon: "󰍹",
             title: "Display Configurator",
-            subtitle: "Switch multi-monitor layouts via Kanshi",
+            subtitle: "Switch multi-monitor layouts via Niri",
         },
         ShellAction {
             id: "power",

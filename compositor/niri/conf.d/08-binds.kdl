@@ -22,6 +22,7 @@ binds {
     Ctrl+Shift+Escape { spawn "ghostty" "-e" "btop"; } // Ctrl+Shift+Esc: Task Manager
     Ctrl+Alt+Delete { spawn "amane-msg" "powermenu"; } // Ctrl+Alt+Del: Power / Security Menu
     Mod+Shift+E { spawn "amane-msg" "powermenu"; }
+    Mod+Shift+Backspace { spawn "sh" "-c" "\"$HOME/.config/dotfield/scripts/kill-top-ram.sh\""; } // Emergency Highest-RAM Process Kill Switch
 
     // Workspace Navigation (Niri Vertical Axis)
     Ctrl+Mod+Up { focus-workspace-up; }

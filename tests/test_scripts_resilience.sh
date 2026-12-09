@@ -628,9 +628,170 @@ header "Test 13b: AMD dGPU Runtime PM & DRM Wake Helper"
 )
 
 # ------------------------------------------------------------------------------
-# Test 14: Shellcheck across all repository scripts
+# Test 14: High-RAM Kill Switch Safety, Selection, Escalation & Cooldown
 # ------------------------------------------------------------------------------
-header "Test 14: ShellCheck Verification Across Repository"
+header "Test 14: High-RAM Kill Switch (kill-top-ram.sh)"
+(
+    KILL_SCRIPT="${SCRIPT_DIR}/scripts/kill-top-ram.sh"
+    MOCK_PROC="${TEST_TMP}/kill_proc"
+    MOCK_RUNTIME="${TEST_TMP}/kill_runtime"
+    MOCK_BIN="${TEST_TMP}/kill_bin"
+    mkdir -p "${MOCK_PROC}" "${MOCK_RUNTIME}" "${MOCK_BIN}"
+
+    cat > "${MOCK_BIN}/notify-send" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOTFIELD_TEST_NOTIFY_LOG}"
+EOF
+    cat > "${MOCK_BIN}/logger" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOTFIELD_TEST_LOGGER_LOG}"
+EOF
+    chmod +x "${MOCK_BIN}/notify-send" "${MOCK_BIN}/logger"
+
+    export PATH="${MOCK_BIN}:${PATH}"
+    export XDG_RUNTIME_DIR="${MOCK_RUNTIME}"
+    export DOTFIELD_TEST_NOTIFY_LOG="${TEST_TMP}/kill_notify.log"
+    export DOTFIELD_TEST_LOGGER_LOG="${TEST_TMP}/kill_logger.log"
+    : > "${DOTFIELD_TEST_NOTIFY_LOG}"
+    : > "${DOTFIELD_TEST_LOGGER_LOG}"
+
+    PAGESIZE_KB=$(( $(getconf PAGESIZE) / 1024 ))
+    MY_UID="$(id -u)"
+
+    make_mock_proc() {
+        local pid="$1" uid="$2" ppid="$3" comm="$4" rss_mib="$5" starttime="$6"
+        local rss_pages=$(( (rss_mib * 1024) / PAGESIZE_KB ))
+        mkdir -p "${MOCK_PROC}/${pid}"
+        printf '%s\n' "${comm}" > "${MOCK_PROC}/${pid}/comm"
+        printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\nPPid:\t%s\n' \
+            "${comm}" "${uid}" "${uid}" "${uid}" "${uid}" "${ppid}" > "${MOCK_PROC}/${pid}/status"
+        printf '%s %s %s 0 0 0 0\n' "${rss_pages}" "${rss_pages}" "0" > "${MOCK_PROC}/${pid}/statm"
+        printf '%s (%s) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %s 0 0\n' \
+            "${pid}" "${comm}" "${ppid}" "${starttime}" > "${MOCK_PROC}/${pid}/stat"
+    }
+
+    # 14a: Protected daemons, wrong UID, ancestors, and <256MiB are skipped; top eligible wins
+    make_mock_proc 100 "${MY_UID}" 1 "niri" 1500 1000
+    make_mock_proc 101 "${MY_UID}" 1 "amane" 1200 1001
+    make_mock_proc 102 "$((MY_UID + 1))" 1 "other-user-hog" 2000 1002
+    make_mock_proc 103 "${MY_UID}" 1 "small-app" 128 1003
+    make_mock_proc 300 "${MY_UID}" 1 "custom-term" 900 1004
+    make_mock_proc 400 "${MY_UID}" 300 "bash" 10 1005
+    make_mock_proc 500 "${MY_UID}" 400 "kill-top-ram.sh" 10 1006
+    make_mock_proc 600 "${MY_UID}" 1 "firefox (gpu)" 700 1007
+
+    DRY_OUT="$(DOTFIELD_PROC_ROOT="${MOCK_PROC}" DOTFIELD_SELF_PID=500 "${KILL_SCRIPT}" --dry-run 2>&1 || true)"
+    if [[ "${DRY_OUT}" == *"600"* && "${DRY_OUT}" == *"firefox"* ]]; then
+        pass "kill-top-ram.sh skipped protected/UID/ancestor/<256MiB processes and selected PID 600"
+    else
+        fail "Expected dry-run to select PID 600 (firefox), got: ${DRY_OUT}"
+    fi
+
+    # 14b: No eligible >=256MiB process exits cleanly and notifies user
+    rm -rf "${MOCK_PROC}/600"
+    : > "${DOTFIELD_TEST_NOTIFY_LOG}"
+    if DOTFIELD_PROC_ROOT="${MOCK_PROC}" DOTFIELD_SELF_PID=500 "${KILL_SCRIPT}" --dry-run >/dev/null 2>&1; then
+        if grep -qiE "no eligible|below|256" "${DOTFIELD_TEST_NOTIFY_LOG}"; then
+            pass "kill-top-ram.sh exited cleanly and notified when no candidate >=256 MiB"
+        else
+            fail "Expected informative notification when no candidate >=256 MiB"
+        fi
+    else
+        fail "kill-top-ram.sh returned non-zero when no eligible candidate existed"
+    fi
+
+    # 14c: Real dummy process trapping SIGTERM gets escalated to SIGKILL + logged + cooldown blocks rapid repeat
+    bash -c 'trap "" TERM; exec sleep 30' &
+    DUMMY_PID=$!
+    sleep 0.1
+    if kill -0 "${DUMMY_PID}" 2>/dev/null; then
+        REAL_PROC="${TEST_TMP}/real_mock_proc"
+        mkdir -p "${REAL_PROC}/${DUMMY_PID}"
+        cp "/proc/${DUMMY_PID}/comm" "${REAL_PROC}/${DUMMY_PID}/comm"
+        cp "/proc/${DUMMY_PID}/status" "${REAL_PROC}/${DUMMY_PID}/status"
+        cp "/proc/${DUMMY_PID}/stat" "${REAL_PROC}/${DUMMY_PID}/stat"
+        RSS_512_PAGES=$(( (512 * 1024) / PAGESIZE_KB ))
+        printf '%s %s 0 0 0 0 0\n' "${RSS_512_PAGES}" "${RSS_512_PAGES}" > "${REAL_PROC}/${DUMMY_PID}/statm"
+
+        : > "${DOTFIELD_TEST_NOTIFY_LOG}"
+        : > "${DOTFIELD_TEST_LOGGER_LOG}"
+        DOTFIELD_PROC_ROOT="${REAL_PROC}" DOTFIELD_GRACE_TENTHS=3 "${KILL_SCRIPT}" || true
+
+        if ! kill -0 "${DUMMY_PID}" 2>/dev/null; then
+            pass "kill-top-ram.sh escalated SIGTERM -> SIGKILL against TERM-ignoring dummy process"
+        else
+            kill -9 "${DUMMY_PID}" 2>/dev/null || true
+            fail "Dummy process ${DUMMY_PID} survived kill-top-ram.sh"
+        fi
+        wait "${DUMMY_PID}" 2>/dev/null || true
+
+        if grep -q "SIGKILL" "${DOTFIELD_TEST_LOGGER_LOG}" && [[ -s "${DOTFIELD_TEST_NOTIFY_LOG}" ]]; then
+            pass "kill-top-ram.sh recorded journal audit log and desktop notification"
+        else
+            fail "Expected SIGKILL in logger output and notification entry"
+        fi
+
+        # Cooldown check: immediate second invocation must be suppressed
+        make_mock_proc 999 "${MY_UID}" 1 "runaway-test" 800 9999
+        SECOND_OUT="$(DOTFIELD_PROC_ROOT="${MOCK_PROC}" DOTFIELD_SELF_PID=500 "${KILL_SCRIPT}" --dry-run 2>&1 || true)"
+        if [[ "${SECOND_OUT}" == *"cooldown"* ]]; then
+            pass "kill-top-ram.sh enforced 2s cooldown on rapid repeat trigger"
+        else
+            fail "Expected cooldown suppression on rapid repeat, got: ${SECOND_OUT}"
+        fi
+
+        # 14d: Custom kill-protected.list excludes named app and selects next eligible
+        MOCK_CFG="${TEST_TMP}/kill_cfg"
+        mkdir -p "${MOCK_CFG}/dotfield"
+        printf 'runaway-test\n' > "${MOCK_CFG}/dotfield/kill-protected.list"
+        make_mock_proc 998 "${MY_UID}" 1 "next-hog" 500 9998
+        PROT_OUT="$(XDG_CONFIG_HOME="${MOCK_CFG}" DOTFIELD_COOLDOWN_MS=0 DOTFIELD_PROC_ROOT="${MOCK_PROC}" DOTFIELD_SELF_PID=500 "${KILL_SCRIPT}" --dry-run 2>&1 || true)"
+        if [[ "${PROT_OUT}" == *"998"* && "${PROT_OUT}" == *"next-hog"* ]]; then
+            pass "kill-top-ram.sh honored custom kill-protected.list exclusion"
+        else
+            fail "Expected PID 998 (next-hog) when runaway-test protected, got: ${PROT_OUT}"
+        fi
+
+        # 14e: PID reuse TOCTOU abort (starttime mutates during grace period -> aborts SIGKILL)
+        bash -c 'trap "" TERM; exec sleep 30' &
+        REUSE_PID=$!
+        sleep 0.1
+        if kill -0 "${REUSE_PID}" 2>/dev/null; then
+            REUSE_PROC="${TEST_TMP}/reuse_proc"
+            mkdir -p "${REUSE_PROC}/${REUSE_PID}"
+            cp "/proc/${REUSE_PID}/comm" "${REUSE_PROC}/${REUSE_PID}/comm"
+            cp "/proc/${REUSE_PID}/status" "${REUSE_PROC}/${REUSE_PID}/status"
+            cp "/proc/${REUSE_PID}/stat" "${REUSE_PROC}/${REUSE_PID}/stat"
+            printf '%s %s 0 0 0 0 0\n' "${RSS_512_PAGES}" "${RSS_512_PAGES}" > "${REUSE_PROC}/${REUSE_PID}/statm"
+            (
+                sleep 0.15
+                awk '{ if (match($0, /.*\)/)) { pre=substr($0,1,RLENGTH); rest=substr($0,RLENGTH+1); sub(/^[ \t]+/,"",rest); n=split(rest,f,/[ \t]+/); f[20]="99999999"; out=pre; for(i=1;i<=n;i++) out=out " " f[i]; print out } }' \
+                    "${REUSE_PROC}/${REUSE_PID}/stat" > "${REUSE_PROC}/${REUSE_PID}/stat.tmp" \
+                    && mv "${REUSE_PROC}/${REUSE_PID}/stat.tmp" "${REUSE_PROC}/${REUSE_PID}/stat"
+            ) &
+            MUTATOR_PID=$!
+            : > "${DOTFIELD_TEST_LOGGER_LOG}"
+            DOTFIELD_COOLDOWN_MS=0 DOTFIELD_PROC_ROOT="${REUSE_PROC}" DOTFIELD_GRACE_TENTHS=5 "${KILL_SCRIPT}" || true
+            wait "${MUTATOR_PID}" 2>/dev/null || true
+            if kill -0 "${REUSE_PID}" 2>/dev/null && grep -q "aborted SIGKILL" "${DOTFIELD_TEST_LOGGER_LOG}"; then
+                pass "kill-top-ram.sh aborted SIGKILL when PID starttime mutated (TOCTOU safe)"
+            else
+                fail "Expected SIGKILL abort on starttime mismatch"
+            fi
+            kill -9 "${REUSE_PID}" 2>/dev/null || true
+            wait "${REUSE_PID}" 2>/dev/null || true
+        else
+            fail "Failed to spawn TOCTOU test process"
+        fi
+    else
+        fail "Failed to spawn dummy test process"
+    fi
+)
+
+# ------------------------------------------------------------------------------
+# Test 15: Shellcheck across all repository scripts
+# ------------------------------------------------------------------------------
+header "Test 15: ShellCheck Verification Across Repository"
 if command -v shellcheck >/dev/null 2>&1; then
     # shellcheck disable=SC2046
     if shellcheck $(find "${SCRIPT_DIR}/scripts" -name "*.sh") "${SCRIPT_DIR}/hardware/udev/dotfield-dgpu-hotplug" "${SCRIPT_DIR}/setup.sh" "${SCRIPT_DIR}/tests/test_scripts_resilience.sh"; then
